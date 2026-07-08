@@ -31,6 +31,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         node-version: ['node-new', 'node-old']
     steps:
@@ -181,6 +182,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest-16core # avoid exit 129
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
     steps:
@@ -304,6 +306,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
     steps:
@@ -438,6 +441,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in governance/package.json
         engine: ['node-new', 'node-old']
@@ -476,6 +480,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in governance/package.json
         engine: ['node-new', 'node-old']
@@ -514,6 +519,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in portfolio-contract/package.json
         engine: ['node-new', 'node-old']
@@ -552,6 +558,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in solo/package.json
         engine: ['node-new', 'node-old']
@@ -590,6 +597,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest-16core # avoid exit 129
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in cosmic-swingset/package.json
         engine: ['node-new', 'node-old', 'xs']
@@ -670,6 +678,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
         # Run parallel testing jobs, each executing a subset.
@@ -713,6 +722,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
         # Run parallel testing jobs, each executing a subset.
@@ -762,6 +772,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
     steps:
@@ -803,6 +814,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
     steps:
