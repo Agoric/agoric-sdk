@@ -2,9 +2,11 @@ stateDiagram-v2
 [*] --> transaction_defined
 state transaction_defined
 note right of transaction_defined
-  User specifies their portfolio offer in a transaction (usually in the Ymax web UI)
+  User specifies their portfolio offer in a transaction (usually in the Ymax web UI).
+  After a wind-down upgrade opts in, a holder of the planner capability may
+  initiate a withdrawal without an owner offer or delegation.
 end note
-transaction_defined --> transaction_committed: User signed a transaction with the offer and broadcast it
+transaction_defined --> transaction_committed: Requester signs and broadcasts the transaction
 state transaction_committed
 note right of transaction_committed
   The user's transaction is in consensus
