@@ -11,13 +11,9 @@ import (
 	"github.com/stretchr/testify/suite"
 	"go.uber.org/mock/gomock"
 
-	"cosmossdk.io/log"
-	"cosmossdk.io/store"
-	storemetrics "cosmossdk.io/store/metrics"
 	storetypes "cosmossdk.io/store/types"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	cmttime "github.com/cometbft/cometbft/types/time"
-	dbm "github.com/cosmos/cosmos-db"
 	"github.com/cosmos/cosmos-sdk/codec"
 	paramskeeper "github.com/cosmos/cosmos-sdk/x/params/keeper"
 
@@ -142,14 +138,19 @@ func TestMsgServer(t *testing.T) {
 
 // testMsgServerEnv holds the test environment for message server tests
 type testMsgServerEnv struct {
-	ctx       sdk.Context
+	*admissionApp
+	storage   *swingtestutil.MockVstorageKeeper
+	bank      *swingtestutil.MockBankKeeper
+	accounts  *swingtestutil.MockAccountKeeper
+	keeper    keeper.Keeper
+	admission *admissionKeeper
 	msgServer types.MsgServer
 	ctrl      *gomock.Controller
 }
 
 // setupMsgServerTest creates a test environment with a configured keeper and message server.
 // If expectPushQueueItem is true, the mock vstorage keeper will expect a PushQueueItem call.
-func setupMsgServerTest(t *testing.T, expectPushQueueItem bool) *testMsgServerEnv {
+func setupMsgServerTest(t *testing.T, expectPushQueueItem bool, extraKeys ...storetypes.StoreKey) *testMsgServerEnv {
 	t.Helper()
 
 	// Create mock controller
@@ -169,23 +170,14 @@ func setupMsgServerTest(t *testing.T, expectPushQueueItem bool) *testMsgServerEn
 	}
 
 	// Create keeper with stores
-	encCfg := moduletestutil.MakeTestEncodingConfig()
 	key := storetypes.NewKVStoreKey(types.StoreKey)
 	paramsKey := storetypes.NewKVStoreKey("params")
 	paramsTKey := storetypes.NewTransientStoreKey("transient_params")
 
-	db := dbm.NewMemDB()
-	logger := log.NewNopLogger()
-	ms := store.NewCommitMultiStore(db, logger, storemetrics.NewNoOpMetrics())
-	ms.MountStoreWithDB(key, storetypes.StoreTypeIAVL, db)
-	ms.MountStoreWithDB(paramsKey, storetypes.StoreTypeIAVL, db)
-	ms.MountStoreWithDB(paramsTKey, storetypes.StoreTypeTransient, db)
-	err := ms.LoadLatestVersion()
-	if err != nil {
-		t.Fatalf("Failed to load multi-store: %v", err)
-	}
-
-	ctx := sdk.NewContext(ms, cmtproto.Header{Time: cmttime.Now()}, false, logger)
+	admission := &admissionKeeper{queueAllowed: 100}
+	app := newAdmissionApp(t, admission.handler(), append([]storetypes.StoreKey{key, paramsKey, paramsTKey}, extraKeys...)...)
+	ctx := app.ctx
+	encCfg := app.encCfg
 
 	callToController := func(ctx sdk.Context, jsonRequest string) (jsonReply string, err error) {
 		return "", nil
@@ -207,11 +199,18 @@ func setupMsgServerTest(t *testing.T, expectPushQueueItem bool) *testMsgServerEn
 		callToController,
 	)
 	testKeeper.SetParams(ctx, types.DefaultParams())
+	testKeeper.SetParams(app.app.NewContext(true), types.DefaultParams())
 
+	types.RegisterMsgServer(app.app.MsgServiceRouter(), keeper.NewMsgServerImpl(testKeeper))
 	return &testMsgServerEnv{
-		ctx:       ctx,
-		msgServer: keeper.NewMsgServerImpl(testKeeper),
-		ctrl:      ctrl,
+		admissionApp: app,
+		storage:      mockVstorageKeeper,
+		bank:         mockBankKeeper,
+		accounts:     mockAccountKeeper,
+		keeper:       testKeeper,
+		admission:    admission,
+		msgServer:    keeper.NewMsgServerImpl(testKeeper),
+		ctrl:         ctrl,
 	}
 }
 
@@ -238,7 +237,7 @@ func TestInstallBundle(t *testing.T) {
 		CompressedBundle: buf.Bytes(),
 		UncompressedSize: int64(len(bundleData)),
 	}
-	resp, err := env.msgServer.InstallBundle(env.ctx, msg)
+	resp, err := env.execute(t, msg)
 	if err != nil {
 		t.Fatalf("InstallBundle failed: %v", err)
 	}
@@ -265,7 +264,7 @@ func TestInstallBundleJustUnderSizeLimit(t *testing.T) {
 	}
 
 	// Bundle just under the limit should pass size validation (but fail on decompression)
-	_, err := env.msgServer.InstallBundle(env.ctx, msg)
+	_, err := env.execute(t, msg)
 	if err == nil {
 		t.Fatal("Expected error for mismatched uncompressed size")
 	}
@@ -292,7 +291,7 @@ func TestInstallBundleAtSizeLimit(t *testing.T) {
 	}
 
 	// With exclusive limit, a bundle at exactly the limit should be rejected
-	_, err := env.msgServer.InstallBundle(env.ctx, msg)
+	_, err := env.execute(t, msg)
 	if err == nil {
 		t.Fatal("Bundle at the limit should fail validation (exclusive limit)")
 	}
@@ -317,7 +316,7 @@ func TestInstallBundleChunkCountAtLimit(t *testing.T) {
 		ChunkedArtifact: chunkedArtifact,
 	}
 
-	_, err := env.msgServer.InstallBundle(env.ctx, msg)
+	_, err := env.execute(t, msg)
 	if err != nil {
 		t.Fatalf("bundle with max chunk count should be accepted, got %v", err)
 	}
@@ -339,7 +338,7 @@ func TestInstallBundleChunkCountOverLimit(t *testing.T) {
 		ChunkedArtifact: chunkedArtifact,
 	}
 
-	_, err := env.msgServer.InstallBundle(env.ctx, msg)
+	_, err := env.execute(t, msg)
 	if err == nil {
 		t.Fatal("expected error for bundle with too many chunks")
 	}
@@ -361,7 +360,7 @@ func TestSendChunkUsesWrappedContext(t *testing.T) {
 	}
 
 	require.NotPanics(t, func() {
-		_, err := env.msgServer.SendChunk(env.ctx, msg)
+		_, err := env.execute(t, msg)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "Chunk size must be at most")
 	})
@@ -385,7 +384,7 @@ func TestInstallBundleOverSizeLimit(t *testing.T) {
 	}
 
 	// This should fail during size validation
-	_, err := env.msgServer.InstallBundle(env.ctx, msg)
+	_, err := env.execute(t, msg)
 	if err == nil {
 		t.Fatal("Bundle over the limit should fail validation")
 	}

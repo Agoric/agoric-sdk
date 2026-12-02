@@ -10,6 +10,9 @@ import (
 // Sender makes a request of our associated VM.
 type Sender func(ctx context.Context, needReply bool, jsonRequest string) (jsonReply string, err error)
 
+// ControllerAdmissionMsg participates in both ante admission protocols. Its
+// public message-server method must call RequireControllerAdmission before any
+// work, so dispatch loops that bypass those protocols fail closed.
 type ControllerAdmissionMsg interface {
 	sdk.Msg
 	CheckAdmissibility(sdk.Context, interface{}) error
