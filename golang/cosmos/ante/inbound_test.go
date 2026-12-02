@@ -144,7 +144,9 @@ func TestInboundAnteHandle(t *testing.T) {
 			}
 			decorator := NewInboundDecorator(mock)
 			newCtx, err := decorator.AnteHandle(ctx, tt.tx, tt.simulate, nilAnteHandler)
-			if !reflect.DeepEqual(newCtx, ctx) {
+			// The decorator may add the shared budget to the base context while
+			// preserving all other SDK context properties.
+			if !reflect.DeepEqual(newCtx.WithContext(ctx.Context()), ctx) {
 				t.Errorf("want ctx %v, got %v", ctx, newCtx)
 			}
 			if err != nil {

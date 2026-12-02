@@ -69,6 +69,7 @@ func (ia inboundAnte) AnteHandle(ctx sdk.Context, tx sdk.Tx, simulate bool, next
 	budget, ok := ctx.Value(inboundBudgetKey{}).(*inboundBudget)
 	if !ok {
 		budget = &inboundBudget{}
+		ctx = ctx.WithValue(inboundBudgetKey{}, budget)
 	}
 	for _, msg := range msgs {
 		inbounds := inboundMessages(msg)
