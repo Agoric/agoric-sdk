@@ -2,6 +2,7 @@ package ante
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/cosmos/cosmos-sdk/baseapp/approval"
@@ -44,4 +45,26 @@ func TestNestedInboundAllowanceIsShared(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFailedChildDoesNotReplenishInboundAllowance(t *testing.T) {
+	k := mockSwingsetKeeper{inboundLimit: 100}
+	chain := sdk.ChainAnteDecorators(NewInboundDecorator(k), NewAdmissionDecorator(k))
+	lateErr := errors.New("later child ante failure")
+	failedChild := BindControllerAdmission(func(ctx sdk.Context, tx sdk.Tx, simulate bool) (sdk.Context, error) {
+		ctx, err := chain(ctx, tx, simulate)
+		require.NoError(t, err)
+		return ctx, lateErr
+	})
+	parent := BindControllerAdmission(func(ctx sdk.Context, tx sdk.Tx, simulate bool) (sdk.Context, error) {
+		ctx, err := chain(ctx, tx, simulate)
+		require.NoError(t, err)
+		_, err = failedChild(ctx, makeTestTx(&types.MsgProvision{}), simulate)
+		require.ErrorIs(t, err, lateErr)
+		_, err = BindControllerAdmission(chain)(ctx, makeTestTx(&types.MsgProvision{}), simulate)
+		require.ErrorIs(t, err, ErrInboundQueueFull)
+		return ctx, nil
+	})
+	_, err := parent(sdk.Context{}.WithContext(context.Background()), makeTestTx(&banktypes.MsgSend{}), false)
+	require.NoError(t, err)
 }
