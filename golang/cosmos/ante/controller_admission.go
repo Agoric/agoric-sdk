@@ -31,6 +31,9 @@ type admissionReceipts struct {
 // authorize execution. The wrapper does not perform or waive either check.
 func BindControllerAdmission(next sdk.AnteHandler) sdk.AnteHandler {
 	return func(ctx sdk.Context, tx sdk.Tx, simulate bool) (sdk.Context, error) {
+		if _, ok := ctx.Value(inboundBudgetKey{}).(*inboundBudget); !ok {
+			ctx = ctx.WithValue(inboundBudgetKey{}, &inboundBudget{})
+		}
 		msgs := append([]sdk.Msg(nil), tx.GetMsgs()...)
 		receipts := &admissionReceipts{
 			msgs: msgs, checks: make([]admissionCheck, len(msgs)), used: make([]bool, len(msgs)),

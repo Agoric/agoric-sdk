@@ -5,6 +5,7 @@ import (
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 	"github.com/hashicorp/go-metrics"
+	"sync"
 
 	"github.com/Agoric/agoric-sdk/golang/cosmos/vm"
 	swingtypes "github.com/Agoric/agoric-sdk/golang/cosmos/x/swingset/types"
@@ -40,6 +41,16 @@ const (
 // TODO: We don't have a more appropriate error type for this.
 var ErrInboundQueueFull = sdkerrors.ErrMempoolIsFull
 
+type inboundBudgetKey struct{}
+
+// Nested approval scopes share the outer transaction's budget. Reservations
+// are monotonic: catching a child's ante failure cannot replenish the limit.
+type inboundBudget struct {
+	mu          sync.Mutex
+	initialized bool
+	remaining   int32
+}
+
 // inboundAnte is an sdk.AnteDecorator which enforces the allowed size of the inbound queue.
 type inboundAnte struct {
 	sk SwingsetKeeper
@@ -55,28 +66,23 @@ func NewInboundDecorator(sk SwingsetKeeper) sdk.AnteDecorator {
 // with pure Cosmos-level Txs.
 func (ia inboundAnte) AnteHandle(ctx sdk.Context, tx sdk.Tx, simulate bool, next sdk.AnteHandler) (sdk.Context, error) {
 	msgs := tx.GetMsgs()
-	inboundsAllowed := int32(-1)
+	budget, ok := ctx.Value(inboundBudgetKey{}).(*inboundBudget)
+	if !ok {
+		budget = &inboundBudget{}
+	}
 	for _, msg := range msgs {
 		inbounds := inboundMessages(msg)
 		if inbounds == 0 {
 			continue
 		}
-		if inboundsAllowed == -1 {
-			var err error
-			inboundsAllowed, err = ia.allowedInbound(ctx)
-			if err != nil {
-				return ctx, err
-			}
-		}
 		isHighPriority, err := ia.isPriorityMessage(ctx, msg)
 		if err != nil {
 			return ctx, err
 		}
-		if inboundsAllowed >= inbounds {
-			inboundsAllowed -= inbounds
-		} else if isHighPriority {
-			inboundsAllowed = 0
-		} else {
+		if err := budget.reserve(ctx, ia, inbounds, isHighPriority); err != nil {
+			if err != ErrInboundQueueFull {
+				return ctx, err
+			}
 			defer func() {
 				telemetry.IncrCounterWithLabels(
 					[]string{"tx", "ante", "inbound_not_allowed"},
@@ -91,6 +97,26 @@ func (ia inboundAnte) AnteHandle(ctx sdk.Context, tx sdk.Tx, simulate bool, next
 	}
 	recordAdmissionCheck(ctx, msgs, inboundChecked)
 	return next(ctx, tx, simulate)
+}
+
+func (b *inboundBudget) reserve(ctx sdk.Context, ia inboundAnte, count int32, priority bool) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.initialized {
+		allowed, err := ia.allowedInbound(ctx)
+		if err != nil {
+			return err
+		}
+		b.remaining, b.initialized = allowed, true
+	}
+	if b.remaining >= count {
+		b.remaining -= count
+	} else if priority {
+		b.remaining = 0
+	} else {
+		return ErrInboundQueueFull
+	}
+	return nil
 }
 
 func (ia inboundAnte) isPriorityMessage(ctx sdk.Context, msg sdk.Msg) (bool, error) {
