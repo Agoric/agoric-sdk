@@ -12,7 +12,8 @@ type Sender func(ctx context.Context, needReply bool, jsonRequest string) (jsonR
 
 // ControllerAdmissionMsg participates in both ante admission protocols. Its
 // public message-server method must call RequireControllerAdmission before any
-// work, so dispatch loops that bypass those protocols fail closed.
+// work. The current scope needs distinct inbound and VM admission receipts;
+// nested loops must run their own antehandler to obtain fresh approvals.
 type ControllerAdmissionMsg interface {
 	sdk.Msg
 	CheckAdmissibility(sdk.Context, interface{}) error
