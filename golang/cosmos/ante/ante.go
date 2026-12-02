@@ -18,6 +18,11 @@ type HandlerOptions struct {
 	FeeCollectorName string
 	AdmissionData    interface{}
 	SwingsetKeeper   SwingsetKeeper
+
+	// Reuse these same admission checks in authenticated nested loops. Nil
+	// selects the default decorators for the supplied keeper capabilities.
+	InboundDecorator   sdk.AnteDecorator
+	AdmissionDecorator sdk.AnteDecorator
 }
 
 func NewAnteHandler(opts HandlerOptions) (sdk.AnteHandler, error) {
@@ -41,6 +46,14 @@ func NewAnteHandler(opts HandlerOptions) (sdk.AnteHandler, error) {
 	if sigGasConsumer == nil {
 		sigGasConsumer = ante.DefaultSigVerificationGasConsumer
 	}
+	inbound := opts.InboundDecorator
+	if inbound == nil {
+		inbound = NewInboundDecorator(opts.SwingsetKeeper)
+	}
+	admission := opts.AdmissionDecorator
+	if admission == nil {
+		admission = NewAdmissionDecorator(opts.AdmissionData)
+	}
 
 	anteDecorators := []sdk.AnteDecorator{
 		ante.NewSetUpContextDecorator(),
@@ -49,17 +62,18 @@ func NewAnteHandler(opts HandlerOptions) (sdk.AnteHandler, error) {
 		ante.NewTxTimeoutHeightDecorator(),
 		ante.NewValidateMemoDecorator(opts.AccountKeeper),
 		ante.NewConsumeGasForTxSizeDecorator(opts.AccountKeeper),
-		NewInboundDecorator(opts.SwingsetKeeper),
+		inbound,
 		ante.NewDeductFeeDecoratorWithName(opts.AccountKeeper, opts.BankKeeper, opts.FeegrantKeeper, nil, opts.FeeCollectorName),
 		// SetPubKeyDecorator must be called before all signature verification decorators
 		ante.NewSetPubKeyDecorator(opts.AccountKeeper),
 		ante.NewValidateSigCountDecorator(opts.AccountKeeper),
 		ante.NewSigGasConsumeDecorator(opts.AccountKeeper, sigGasConsumer),
 		ante.NewSigVerificationDecorator(opts.AccountKeeper, opts.SignModeHandler),
-		NewAdmissionDecorator(opts.AdmissionData),
+		admission,
 		ante.NewIncrementSequenceDecorator(opts.AccountKeeper),
 		ibcante.NewRedundantRelayDecorator(opts.IBCKeeper),
 	}
 
-	return BindControllerAdmission(sdk.ChainAnteDecorators(anteDecorators...)), nil
+	// BaseApp's shared approval loop establishes and seals the approval scope.
+	return sdk.ChainAnteDecorators(anteDecorators...), nil
 }

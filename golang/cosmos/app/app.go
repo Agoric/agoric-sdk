@@ -514,6 +514,13 @@ func NewAgoricApp(
 	)
 	app.swingsetPort = app.AgdServer.MustRegisterPortHandler("swingset", swingset.NewPortHandler(app.SwingSetKeeper))
 
+	// Share the admission check instances between top-level auth and authorized
+	// MsgExec constituents. Authz performs grant checks before this narrow chain;
+	// it must not repeat signatures, account sequences, or transaction fees.
+	inboundDecorator := appante.NewInboundDecorator(app.SwingSetKeeper)
+	admissionDecorator := appante.NewAdmissionDecorator(app.SwingSetKeeper)
+	app.AuthzKeeper = app.AuthzKeeper.WithAnteHandler(sdk.ChainAnteDecorators(inboundDecorator, admissionDecorator))
+
 	app.SwingStoreExportsHandler = *swingsetkeeper.NewSwingStoreExportsHandler(
 		app.Logger(),
 		func(action vm.Jsonable, mustNotBeInited bool) (string, error) {
@@ -934,10 +941,12 @@ func NewAgoricApp(
 				SignModeHandler: app.txConfig.SignModeHandler(),
 				SigGasConsumer:  ante.DefaultSigVerificationGasConsumer,
 			},
-			IBCKeeper:        app.IBCKeeper,
-			AdmissionData:    app.SwingSetKeeper,
-			FeeCollectorName: vbanktypes.ReservePoolName,
-			SwingsetKeeper:   app.SwingSetKeeper,
+			IBCKeeper:          app.IBCKeeper,
+			AdmissionData:      app.SwingSetKeeper,
+			FeeCollectorName:   vbanktypes.ReservePoolName,
+			SwingsetKeeper:     app.SwingSetKeeper,
+			InboundDecorator:   inboundDecorator,
+			AdmissionDecorator: admissionDecorator,
 		},
 	)
 	if err != nil {

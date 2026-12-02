@@ -101,6 +101,7 @@ type admissionKeeper struct {
 	omitInbound    bool
 	omitController bool
 	noBinding      bool
+	sharedChecks   []sdk.AnteDecorator
 }
 
 func (k *admissionKeeper) handler() sdk.AnteHandler {
@@ -111,6 +112,9 @@ func (k *admissionKeeper) handler() sdk.AnteHandler {
 		}
 		if !k.omitController {
 			decorators = append(decorators, ante.NewAdmissionDecorator(k))
+		}
+		if k.sharedChecks != nil {
+			decorators = k.sharedChecks
 		}
 		handler := sdk.ChainAnteDecorators(decorators...)
 		if !k.noBinding {

@@ -18,6 +18,11 @@ The Cosmos SDK `baseapp/approval` package provides the generic mechanism:
 - `DecorateAnteHandler` snapshots the message occurrences and creates a fresh
   scope. It closes issuance when ante returns or panics, and seals the approval
   only when the entire chain succeeds. Sealed approvals are immutable.
+- `RunMsgs` runs an antehandler in a fresh scope, then dispatches all message
+  occurrences through a callback using the resulting context. It stops on the
+  first error, returns no partial results, and closes unused approvals on return
+  or panic. A nil dispatch runs ante only, as for CheckTx. Callers retain control
+  of store branches, gas, authentication, result/event aggregation, and commits.
 - `RunMsg` establishes the active dispatch for one local message occurrence and
   revokes it on return, error, or panic. An occurrence cannot dispatch twice with
   the same approval. Pending child approvals cannot outlive their parent dispatch.
@@ -34,35 +39,53 @@ registry to configure.
 
 ## Participating loops
 
-`NewAnteHandler` installs `BindControllerAdmission` around the top-level chain;
-BaseApp dispatch delegates to `approval.RunMsg`. A nested loop can participate by
-running its own decorated antehandler and using the same dispatch helper:
+BaseApp runs its raw antehandler and message dispatch through
+`approval.RunMsgs`. `NewAnteHandler` builds the top-level chain; BaseApp supplies
+its approval scope. Successful ante writes still commit separately from message
+writes, so fees and account sequences retain their existing failure semantics.
+CheckTx/ReCheckTx run ante only; simulation and delivery dispatch messages.
+
+A nested loop can use the same helper with its own admission chain:
 
 ```go
-checkedCtx, err := loopAnte(ctx, tx, simulate)
-if err != nil {
-    return err
-}
-for index, msg := range tx.GetMsgs() {
-    if _, err := approval.RunMsg(checkedCtx, msg, index, router.Handler(msg)); err != nil {
-        return err
-    }
-}
+checkedCtx, results, err := approval.RunMsgs(
+    ctx, tx, simulate, loopAnte,
+    func(msgCtx sdk.Context, msg sdk.Msg, index int) (*sdk.Result, error) {
+        handler := router.Handler(msg)
+        if handler == nil {
+            return nil, sdkerrors.ErrUnknownRequest
+        }
+        return handler(msgCtx, msg)
+    },
+)
 ```
 
-Construct `loopAnte` with `ante.BindControllerAdmission` (or the generic
-`approval.DecorateAnteHandler`) around that loop's admission decorator chain.
-The returned context must be propagated to dispatch. Reuse the same decorated
-checks where their policy is appropriate. Each loop retains its existing signer
-or account authentication; nested admission does not rerun top-level signatures,
-sequence increments, or transaction fees.
+The helper supplies the approval and per-message dispatch scopes. The callback
+must call the raw message handler, without wrapping it in `RunMsg` again. Its
+index is local to this batch; it does not replace outer message provenance.
+`checkedCtx` preserves ante context changes, but its approvals are closed when
+`RunMsgs` returns. Callers can retain or discard store branches and aggregate
+results/events according to their loop's transaction semantics.
 
-Using the dispatch helper with inherited parent approvals does not authorize a
-nested message. Running nested ante without establishing its dispatch does not
-authorize it either. Authz, ICA, LCA, governance, and future unaware loops still
-fail closed for protected messages, while their ordinary Cosmos messages
-continue to execute. No existing nested loop is automatically opted in. A wrapper
-transaction may pass CheckTx and fail when its protected inner message executes.
+`issuer.Decorate` wrappers can be reused across parent and child chains. Existing
+callers that already bind their antehandler with `BindControllerAdmission` or
+`approval.DecorateAnteHandler` are supported too. Manual loops can still use those
+lower-level APIs with `RunMsg`.
+
+Agoric configures authz before module registration with the same inbound and VM
+admission decorator instances used by the parent chain. The loop behind
+`MsgExec` preserves its grant-before-dispatch order: after each constituent's
+grant check, it runs the shared helper for that constituent with the narrow
+admission chain. Earlier constituents can still affect later grants. Context
+changes, including the shared inbound budget, carry between constituents. Authz
+does not repeat top-level signatures, sequence increments, or transaction fees.
+Its existing `authz_msg_index` events and response data are preserved.
+
+The SDK authz keeper's `WithAnteHandler` hook supplies that admission chain.
+Without it, authz still creates fresh scopes, but issues no policy receipts.
+ICA, LCA, governance, and other unaware loops continue to fail closed for
+protected messages while their ordinary Cosmos messages execute. A wrapper
+transaction can pass CheckTx and fail when a protected inner message executes.
 
 ## Shared inbound allowance
 

@@ -137,10 +137,9 @@ func TestParticipatingNestedLoopsShareInboundLimit(t *testing.T) {
 }
 
 func TestAdmissionChecksRequired(t *testing.T) {
-	for _, missing := range []string{"binding", "inbound", "controller"} {
+	for _, missing := range []string{"inbound", "controller"} {
 		t.Run(missing, func(t *testing.T) {
 			env := setupMsgServerTest(t, false)
-			env.admission.noBinding = missing == "binding"
 			env.admission.omitInbound = missing == "inbound"
 			env.admission.omitController = missing == "controller"
 			_, err := env.execute(t, types.NewMsgInstallBundle("{}", submitAddr))
@@ -184,7 +183,7 @@ func TestCheckTxReceiptsCannotAuthorizeDelivery(t *testing.T) {
 		require.Zero(t, response.Code, response.Log)
 	}
 	require.Equal(t, 2, env.admission.charges)
-	env.admission.noBinding = true
+	env.admission.omitController = true
 	_, err = env.execute(t, msg)
 	require.ErrorIs(t, err, vm.ErrControllerAdmissionRequired)
 }
