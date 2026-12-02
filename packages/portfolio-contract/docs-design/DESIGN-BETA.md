@@ -1,5 +1,7 @@
 This file contains WIP design for ymax MVP product
 
+For returning customer assets at shutdown, see the [YMax wind-down design](wind-down.md).
+
 ## Design
 
 ```mermaid
