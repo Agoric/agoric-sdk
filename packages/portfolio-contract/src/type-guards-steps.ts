@@ -38,6 +38,7 @@ export const MAX_PLAN_STEPS = 30;
 const AssetPlaceRefShape = M.or(
   ...seatKeywords.map(kw => `<${kw}>`),
   '+agoric',
+  '-agoric',
   ...values(AxelarChain).map(c => `+${c}`),
   ...values(AxelarChain).map(c => `-${c}`),
   ...values(SupportedChain).map(c => `@${c}`),
@@ -84,6 +85,7 @@ export const getDepositChainOfPlaceRef = (
 export const getWithdrawChainOfPlaceRef = (
   ref: AssetPlaceRef,
 ): AxelarChain | undefined => {
+  if (ref === '-agoric') return undefined;
   const m = ref.match(withdrawRefPattern);
   const chain = m?.groups?.chain;
   if (!chain) return undefined;

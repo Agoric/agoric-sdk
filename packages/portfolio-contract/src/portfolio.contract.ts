@@ -84,6 +84,7 @@ import {
   type PortfolioObservationsVerifier,
 } from './observation-verifier.ts';
 import { preparePlanner } from './planner.exo.ts';
+import { assertWindDownAgoricOwners } from './wind-down-owners.ts';
 import {
   makeValidateOpenMessageRepresentativeInfo,
   preparePortfolioKit,
@@ -405,6 +406,8 @@ export type PortfolioPrivateArgs = OrchestrationPowers & {
   observationAttestor?: `0x${string}`;
   /** Grant existing planner holders authority to wind down any portfolio. */
   windDown?: boolean;
+  /** YDS owner mapping, checked by the upgrade operator before deployment. */
+  windDownAgoricOwners?: Record<string, Bech32Address>;
 };
 
 export const privateArgsShape: TypedPattern<PortfolioPrivateArgs> =
@@ -431,6 +434,7 @@ export const privateArgsShape: TypedPattern<PortfolioPrivateArgs> =
       postalServiceInstance: M.remotable('PostalServiceInstance'),
       observationAttestor: M.string(),
       windDown: M.boolean(),
+      windDownAgoricOwners: M.recordOf(M.string(), M.string()),
     },
     {},
   );
@@ -728,6 +732,8 @@ export const contract = async (
   const getPortfolio = (id: number): PortfolioKit =>
     portfolios.get(id).manager.getKit();
 
+  const windDownAgoricOwners = privateArgs.windDownAgoricOwners ?? {};
+
   const plannerDelegations = zone.mapStore<
     PortfolioKit['planner'],
     PortfolioDelegationClient
@@ -826,11 +832,16 @@ export const contract = async (
     verifyPortfolioObservations,
     timerService,
     windDown: privateArgs.windDown,
+    getAgoricWindDownRecipient: id => windDownAgoricOwners[String(id)],
     windDownConfig: {
       ...defaultFlowConfig,
       features: { ...defaultFlowConfig?.features, experimentalSwap: true },
     },
   });
+
+  assertWindDownAgoricOwners(!!privateArgs.windDown, windDownAgoricOwners, id =>
+    getPortfolio(id).reader.getSourceAccountId(),
+  );
 
   /**
    * Generate sequential portfolio IDs while keeping the portfolios collection private.

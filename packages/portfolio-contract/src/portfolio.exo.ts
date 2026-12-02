@@ -503,6 +503,7 @@ export const preparePortfolioKit = (
     timerService,
     windDown = false,
     windDownConfig,
+    getAgoricWindDownRecipient = () => undefined,
   }: {
     executePlan: (
       seat: ZCFSeat,
@@ -558,6 +559,9 @@ export const preparePortfolioKit = (
     timerService: ERemote<TimerService>;
     windDown?: boolean;
     windDownConfig?: FlowConfig;
+    getAgoricWindDownRecipient?: (
+      portfolioId: number,
+    ) => Bech32Address | undefined;
   },
 ) => {
   const planBindingAddresses = {
@@ -815,6 +819,11 @@ export const preparePortfolioKit = (
          */
         getSourceAccountId(): AccountId | undefined {
           return this.state.sourceAccountId;
+        },
+        /** Only the upgrade can designate a direct Cosmos payout address. */
+        getAgoricWindDownRecipient(): Bech32Address | undefined {
+          if (!windDown || this.state.sourceAccountId) return undefined;
+          return getAgoricWindDownRecipient(this.state.portfolioId);
         },
         checkVersion(versionPre: number, countPre: number) {
           const { policyVersion, rebalanceCount } = this.state;
@@ -1237,18 +1246,22 @@ export const preparePortfolioKit = (
           observations: PlanObservations = { balances: {}, instrumentTvls: {} },
         ): Promise<FlowKey> {
           windDown || Fail`wind-down is not enabled`;
+          await null;
           const { reader, manager, planner } = this.facets;
           reader.checkVersion(
             syncState.policyVersion,
             syncState.rebalanceCount,
           );
           const steps = Array.isArray(plan) ? plan : plan.flow;
-          const sourceAccountId =
-            this.state.sourceAccountId ??
-            Fail`wind-down requires an EVM portfolio`;
-          const { reference } = parseAccountId(sourceAccountId);
-          const toChain = eip155ChainIdToAxelarChain[reference as `${number}`];
-          toChain || Fail`unsupported wind-down source chain ${q(reference)}`;
+          const { sourceAccountId } = this.state;
+          const toChain = sourceAccountId
+            ? eip155ChainIdToAxelarChain[
+                parseAccountId(sourceAccountId).reference as `${number}`
+              ]
+            : reader.getAgoricWindDownRecipient()
+              ? 'agoric'
+              : undefined;
+          toChain || Fail`wind-down requires a registered owner destination`;
           const amount = AmountMath.make(
             usdcBrand,
             steps.reduce(
@@ -1275,7 +1288,13 @@ export const preparePortfolioKit = (
             (!step.src.startsWith('<') && !step.dest.startsWith('<')) ||
               Fail`wind-down cannot use a seat`;
           }
-          vetFlowPlanPlaces(flowPlanContext(detail, true), plan);
+          vetFlowPlanPlaces(
+            {
+              ...flowPlanContext(detail, !!sourceAccountId),
+              agoricWindDown: toChain === 'agoric',
+            },
+            plan,
+          );
           insistLatestFlowFinished(this.state);
           const startedFlow = manager.startFlow(detail);
           planner.submitVersion(
@@ -1598,7 +1617,11 @@ export const preparePortfolioKit = (
           }
           try {
             vetFlowPlanPlaces(
-              flowPlanContext(detail, !!this.state.sourceAccountId),
+              {
+                ...flowPlanContext(detail, !!this.state.sourceAccountId),
+                agoricWindDown:
+                  !!this.facets.reader.getAgoricWindDownRecipient(),
+              },
               steps,
             );
           } catch (reason) {

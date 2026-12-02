@@ -1395,7 +1395,11 @@ test('planner can reject a plan due to insufficient funds', async t => {
   }
 });
 
-const makeWindDownTest = (windDown = true) => {
+const makeWindDownTest = (
+  windDown = true,
+  cosmos = false,
+  recipient?: `agoric1${string}`,
+) => {
   const zone = makeHeapZone();
   const vt = prepareVowTools(zone);
   const board = makeFakeBoard();
@@ -1409,6 +1413,7 @@ const makeWindDownTest = (windDown = true) => {
     vowTools: vt,
     offerArgsShapes: makeOfferArgsShapes(USDC),
     windDown,
+    getAgoricWindDownRecipient: () => recipient,
     eip155ChainIdToAxelarChain: { '42161': 'Arbitrum' },
     executePlan: (_seat, _args, _kit, _detail, started) => {
       resolvedPlan = started!.stepsP;
@@ -1417,7 +1422,9 @@ const makeWindDownTest = (windDown = true) => {
   });
   const portfolio = makePortfolio({
     portfolioId: 1,
-    sourceAccountId: 'eip155:42161:0x7878787878787878787878787878787878787878',
+    sourceAccountId: cosmos
+      ? undefined
+      : 'eip155:42161:0x7878787878787878787878787878787878787878',
   });
   const planner = preparePlanner(zone, {
     getPortfolioPlanner: () => portfolio.planner,
@@ -1497,4 +1504,32 @@ test('wind-down is opt-in and rejects stale or seat-directed plans before reserv
     ),
     'flow1',
   );
+});
+
+test('Cosmos wind-down requires an upgrade recipient and retains Cosmos ownership', async t => {
+  const flow: MovementDesc[] = [
+    { src: '@agoric', dest: '-agoric', amount: { brand: USDC, value: 100n } },
+  ];
+  const sync = { policyVersion: 0, rebalanceCount: 0 };
+  await t.throwsAsync(
+    makeWindDownTest(true, true).planner.startWindDown(1, sync, flow),
+    { message: /requires a registered owner destination/ },
+  );
+  await t.throwsAsync(
+    makeWindDownTest(true, false, 'agoric1owner').planner.startWindDown(
+      1,
+      sync,
+      flow,
+    ),
+    { message: /Agoric wind-down withdrawal/ },
+  );
+  const { planner, portfolio, getResolvedPlan } = makeWindDownTest(
+    true,
+    true,
+    'agoric1owner',
+  );
+  t.is(await planner.startWindDown(1, sync, flow), 'flow1');
+  t.deepEqual(await getResolvedPlan(), { plan: flow, boundSteps: {} });
+  t.is(portfolio.reader.getSourceAccountId(), undefined);
+  t.is(portfolio.reader.getAgoricWindDownRecipient(), 'agoric1owner');
 });
