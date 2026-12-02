@@ -20,8 +20,8 @@ type AdmissionDecorator struct {
 	data interface{}
 }
 
-func NewAdmissionDecorator(data interface{}) AdmissionDecorator {
-	return AdmissionDecorator{data: data}
+func NewAdmissionDecorator(data interface{}) sdk.AnteDecorator {
+	return vm.WithVMAdmissionReceipt(AdmissionDecorator{data: data})
 }
 
 // AnteHandle calls CheckAdmissibility for all messages that implement the
@@ -60,6 +60,5 @@ func (ad AdmissionDecorator) AnteHandle(ctx sdk.Context, tx sdk.Tx, simulate boo
 		return ctx, sdkioerrors.Wrapf(ErrAdmissionRefused, "controller refused message admission: %s", errors[0].Error())
 	}
 
-	recordAdmissionCheck(ctx, msgs, controllerChecked)
 	return next(ctx, tx, simulate)
 }

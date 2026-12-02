@@ -58,7 +58,7 @@ type inboundAnte struct {
 
 // NewInboundDecorator returns an AnteDecorator which honors the allowed size of the inbound queue.
 func NewInboundDecorator(sk SwingsetKeeper) sdk.AnteDecorator {
-	return inboundAnte{sk: sk}
+	return vm.WithInboundAdmissionReceipt(inboundAnte{sk: sk})
 }
 
 // AnteHandle implements sdk.AnteDecorator.
@@ -95,7 +95,6 @@ func (ia inboundAnte) AnteHandle(ctx sdk.Context, tx sdk.Tx, simulate bool, next
 			return ctx, ErrInboundQueueFull
 		}
 	}
-	recordAdmissionCheck(ctx, msgs, inboundChecked)
 	return next(ctx, tx, simulate)
 }
 

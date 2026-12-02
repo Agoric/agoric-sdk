@@ -23,9 +23,8 @@ func TestControllerAdmissionRejectsUnrelatedReceiptType(t *testing.T) {
 	tx := authtx.WrapTx(&tx.Tx{Body: &tx.TxBody{Messages: []*codectypes.Any{anyMsg}}}).GetTx()
 	ante := approval.DecorateAnteHandler(func(ctx sdk.Context, _ sdk.Tx, _ bool) (sdk.Context, error) {
 		require.True(t, issuer.Issue(ctx, msg, 0))
-		// The old callback-based verifier must not substitute for the two
-		// specific receipt types required by the controller admission policy.
-		return vm.WithControllerAdmission(ctx, func(vm.ControllerAdmissionMsg, int) bool { return true }), nil
+		// Neither receipt identity matches the controller's required types.
+		return ctx, nil
 	})
 	ctx, err := ante(sdk.Context{}.WithContext(context.Background()), tx, false)
 	require.NoError(t, err)

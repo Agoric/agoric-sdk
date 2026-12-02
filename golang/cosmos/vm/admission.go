@@ -2,7 +2,7 @@ package vm
 
 import (
 	sdkerrors "cosmossdk.io/errors"
-	"github.com/cosmos/cosmos-sdk/baseapp"
+	"github.com/cosmos/cosmos-sdk/baseapp/approval"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
@@ -10,27 +10,37 @@ import (
 // from transient controller refusal or a full inbound queue.
 var ErrControllerAdmissionRequired = sdkerrors.Register("vm", 2, "controller admission required")
 
-type controllerAdmissionKey struct{}
+// Only the decorator factories hold issuers. The global message-server guard
+// closes over verifiers for these two distinct, process-local receipt types.
+var (
+	inboundIssuer, inboundVerifier       = approval.NewReceiptType()
+	controllerIssuer, controllerVerifier = approval.NewReceiptType()
+)
 
-// WithControllerAdmission installs a verifier for ante's transaction-local
-// receipts. The ante handler owns the receipt state; message servers receive
-// only the ability to consume a receipt, not to approve another message.
-// Installing a verifier alone does not confer BaseApp execution authority.
-func WithControllerAdmission(ctx sdk.Context, consume func(ControllerAdmissionMsg, int) bool) sdk.Context {
-	return ctx.WithValue(controllerAdmissionKey{}, consume)
+func isControllerAdmissionMsg(msg sdk.Msg) bool {
+	_, ok := msg.(ControllerAdmissionMsg)
+	return ok
+}
+
+// WithInboundAdmissionReceipt wraps the inbound check with its private issuer.
+// Reuse this decorated check across loops to issue compatible receipt types in
+// each loop's fresh approval scope. The supplied check owns its policy semantics.
+func WithInboundAdmissionReceipt(check sdk.AnteDecorator) sdk.AnteDecorator {
+	return inboundIssuer.Decorate(check, isControllerAdmissionMsg)
+}
+
+// WithVMAdmissionReceipt wraps the VM admission check with its private issuer.
+// It does not grant issuance authority to message-server verifiers.
+func WithVMAdmissionReceipt(check sdk.AnteDecorator) sdk.AnteDecorator {
+	return controllerIssuer.Decorate(check, isControllerAdmissionMsg)
 }
 
 // RequireControllerAdmission must be the first operation of a public message
-// server method for a ControllerAdmissionMsg. Both ante protocols and the active
-// top-level BaseApp dispatch must identify this exact message occurrence. The
-// execution scope and receipt can each be consumed only once.
+// server method for a ControllerAdmissionMsg. Both receipt types must belong to
+// this exact occurrence in the current sealed approval and active dispatch.
+// A failed requirement consumes neither receipt; success consumes them together.
 func RequireControllerAdmission(ctx sdk.Context, msg ControllerAdmissionMsg) error {
-	consume, ok := ctx.Value(controllerAdmissionKey{}).(func(ControllerAdmissionMsg, int) bool)
-	if !ok || consume == nil {
-		return ErrControllerAdmissionRequired
-	}
-	index, ok := baseapp.ConsumeTxMsgExecution(ctx, msg)
-	if !ok || !consume(msg, index) {
+	if !approval.Require(ctx, msg, inboundVerifier, controllerVerifier) {
 		return ErrControllerAdmissionRequired
 	}
 	return nil

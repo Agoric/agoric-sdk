@@ -14,6 +14,7 @@ import (
 	storetypes "cosmossdk.io/store/types"
 	abci "github.com/cometbft/cometbft/abci/types"
 	"github.com/cosmos/cosmos-sdk/baseapp"
+	"github.com/cosmos/cosmos-sdk/baseapp/approval"
 	baseapptestutil "github.com/cosmos/cosmos-sdk/baseapp/testutil"
 	codecaddress "github.com/cosmos/cosmos-sdk/codec/address"
 	"github.com/cosmos/cosmos-sdk/runtime"
@@ -35,10 +36,105 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/Agoric/agoric-sdk/golang/cosmos/ante"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/vm"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/x/swingset/types"
 	lcakeeper "github.com/Agoric/agoric-sdk/golang/cosmos/x/vlocalchain/keeper"
 )
+
+func TestParticipatingNestedLoopRequiresBothReceipts(t *testing.T) {
+	for _, variant := range []string{"complete", "missing-inbound", "missing-controller", "no-fresh-ante", "no-dispatch-scope"} {
+		t.Run(variant, func(t *testing.T) {
+			env := setupMsgServerTest(t, false)
+			childKeeper := &admissionKeeper{queueAllowed: 100, omitInbound: variant == "missing-inbound", omitController: variant == "missing-controller"}
+			if variant == "complete" {
+				env.storage.EXPECT().PushQueueItem(gomock.Any(), "actionQueue", gomock.Any()).Return(nil)
+			}
+			calls := 0
+			baseapptestutil.RegisterCounterServer(env.app.MsgServiceRouter(), admissionCounter{dispatch: func(ctx sdk.Context) error {
+				calls++
+				msg := types.NewMsgInstallBundle("{}", submitAddr)
+				builder := env.txConfig.NewTxBuilder()
+				require.NoError(t, builder.SetMsgs(msg))
+				childCtx := ctx
+				var err error
+				if variant != "no-fresh-ante" {
+					childCtx, err = childKeeper.handler()(ctx, builder.GetTx(), false)
+					require.NoError(t, err)
+				}
+				handler := env.app.MsgServiceRouter().Handler(msg)
+				if variant == "no-dispatch-scope" {
+					_, err = handler(childCtx, msg)
+				} else {
+					_, err = approval.RunMsg(childCtx, msg, 0, handler)
+				}
+				if variant == "complete" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, vm.ErrControllerAdmissionRequired)
+				}
+				return nil
+			}})
+			_, err := env.execute(t, &baseapptestutil.MsgCounter{Signer: submitAddr.String()})
+			require.NoError(t, err)
+			require.Equal(t, 1, calls)
+		})
+	}
+}
+
+func TestParticipatingNestedLoopsShareInboundLimit(t *testing.T) {
+	for _, variant := range []string{"siblings", "parent-before-child", "parent-after-child", "priority-child"} {
+		t.Run(variant, func(t *testing.T) {
+			env := setupMsgServerTest(t, false)
+			childKeeper := &admissionKeeper{queueAllowed: 100, priority: true}
+			var parent sdk.Msg
+			if variant != "siblings" {
+				parent = types.NewMsgInstallBundle("{}", submitAddr)
+			}
+			env.storage.EXPECT().PushQueueItem(gomock.Any(), "actionQueue", gomock.Any()).Return(nil).Times(1)
+			if variant == "priority-child" {
+				env.storage.EXPECT().HasEntry(gomock.Any(), gomock.Any()).Return(true).AnyTimes()
+				env.storage.EXPECT().PushQueueItem(gomock.Any(), "highPriorityQueue", gomock.Any()).Return(nil)
+			}
+			child := childKeeper.handler()
+			baseapptestutil.RegisterCounterServer(env.app.MsgServiceRouter(), admissionCounter{dispatch: func(ctx sdk.Context) error {
+				runChild := func(msg sdk.Msg) error {
+					builder := env.txConfig.NewTxBuilder()
+					require.NoError(t, builder.SetMsgs(msg))
+					childCtx, err := child(ctx, builder.GetTx(), false)
+					if err != nil {
+						return err
+					}
+					_, err = approval.RunMsg(childCtx, msg, 0, env.app.MsgServiceRouter().Handler(msg))
+					return err
+				}
+				if variant == "siblings" {
+					require.NoError(t, runChild(types.NewMsgInstallBundle("{}", submitAddr)))
+				}
+				if variant == "priority-child" {
+					require.NoError(t, runChild(types.NewMsgWalletSpendAction(submitAddr, "{}")))
+				}
+				require.ErrorIs(t, runChild(types.NewMsgInstallBundle("{}", submitAddr)), ante.ErrInboundQueueFull)
+				return nil
+			}})
+			wrapper := &baseapptestutil.MsgCounter{Signer: submitAddr.String()}
+			msgs := []sdk.Msg{wrapper}
+			if parent != nil {
+				msgs = append(msgs, parent)
+				if variant == "parent-before-child" {
+					msgs[0], msgs[1] = msgs[1], msgs[0]
+				}
+			}
+			_, err := env.execute(t, msgs...)
+			require.NoError(t, err)
+			expectedChildCharges := 0
+			if variant == "siblings" || variant == "priority-child" {
+				expectedChildCharges = 1
+			}
+			require.Equal(t, expectedChildCharges, childKeeper.charges, "a refused inbound must not reach controller admission")
+		})
+	}
+}
 
 func TestAdmissionChecksRequired(t *testing.T) {
 	for _, missing := range []string{"binding", "inbound", "controller"} {
@@ -125,7 +221,7 @@ func TestAdmissionTracksEachMessageOccurrence(t *testing.T) {
 func TestAdmissionVerifierCannotMintExecutionAuthority(t *testing.T) {
 	env := setupMsgServerTest(t, false)
 	msg := types.NewMsgInstallBundle("{}", submitAddr)
-	ctx := vm.WithControllerAdmission(env.ctx, func(vm.ControllerAdmissionMsg, int) bool { return true })
+	ctx := env.ctx
 	ctx = ctx.WithValue(baseapp.TxMsgIdxContextKey, 0)
 	_, err := env.msgServer.InstallBundle(ctx, msg)
 	require.ErrorIs(t, err, vm.ErrControllerAdmissionRequired)
