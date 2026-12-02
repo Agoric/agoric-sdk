@@ -49,6 +49,9 @@ func (keeper msgServer) routeAction(ctx sdk.Context, msg vm.ControllerAdmissionM
 
 func (keeper msgServer) DeliverInbound(goCtx context.Context, msg *types.MsgDeliverInbound) (*types.MsgDeliverInboundResponse, error) {
 	ctx := sdk.UnwrapSDKContext(goCtx)
+	if err := vm.RequireControllerAdmission(ctx, msg); err != nil {
+		return nil, err
+	}
 
 	if msg.Submitter.Empty() {
 		return nil, sdkioerrors.Wrap(sdkerrors.ErrInvalidAddress, "Submitter address cannot be empty")
@@ -89,6 +92,9 @@ type walletAction struct {
 
 func (keeper msgServer) WalletAction(goCtx context.Context, msg *types.MsgWalletAction) (*types.MsgWalletActionResponse, error) {
 	ctx := sdk.UnwrapSDKContext(goCtx)
+	if err := vm.RequireControllerAdmission(ctx, msg); err != nil {
+		return nil, err
+	}
 
 	err := keeper.provisionIfNeeded(ctx, msg.Owner)
 	if err != nil {
@@ -117,6 +123,9 @@ type walletSpendAction struct {
 
 func (keeper msgServer) WalletSpendAction(goCtx context.Context, msg *types.MsgWalletSpendAction) (*types.MsgWalletSpendActionResponse, error) {
 	ctx := sdk.UnwrapSDKContext(goCtx)
+	if err := vm.RequireControllerAdmission(ctx, msg); err != nil {
+		return nil, err
+	}
 
 	err := keeper.provisionIfNeeded(ctx, msg.Owner)
 	if err != nil {
@@ -176,6 +185,9 @@ func (keeper msgServer) provisionIfNeeded(ctx sdk.Context, owner sdk.AccAddress)
 
 func (keeper msgServer) Provision(goCtx context.Context, msg *types.MsgProvision) (*types.MsgProvisionResponse, error) {
 	ctx := sdk.UnwrapSDKContext(goCtx)
+	if err := vm.RequireControllerAdmission(ctx, msg); err != nil {
+		return nil, err
+	}
 
 	err := keeper.ChargeForProvisioning(ctx, msg.Submitter, msg.PowerFlags)
 	if err != nil {
@@ -261,12 +273,16 @@ func (keeper msgServer) validateMsgSendChunk(goCtx context.Context, msg *types.M
 
 func (keeper msgServer) InstallBundle(goCtx context.Context, msg *types.MsgInstallBundle) (*types.MsgInstallBundleResponse, error) {
 	ctx := sdk.UnwrapSDKContext(goCtx)
+	if err := vm.RequireControllerAdmission(ctx, msg); err != nil {
+		return nil, err
+	}
+
 	if err := keeper.validateMsgInstallBundle(goCtx, msg); err != nil {
 		return nil, sdkioerrors.Wrap(sdkerrors.ErrInvalidRequest, err.Error())
 	}
 
 	if msg.ChunkedArtifact == nil || len(msg.ChunkedArtifact.Chunks) == 0 {
-		return keeper.InstallFinishedBundle(goCtx, msg)
+		return keeper.installFinishedBundle(goCtx, msg)
 	}
 
 	// Mark all the chunks as in-flight.
@@ -293,7 +309,7 @@ func (keeper msgServer) InstallBundle(goCtx context.Context, msg *types.MsgInsta
 	return &types.MsgInstallBundleResponse{ChunkedArtifactId: chunkedArtifactId}, nil
 }
 
-func (keeper msgServer) InstallFinishedBundle(goCtx context.Context, msg *types.MsgInstallBundle) (*types.MsgInstallBundleResponse, error) {
+func (keeper msgServer) installFinishedBundle(goCtx context.Context, msg *types.MsgInstallBundle) (*types.MsgInstallBundleResponse, error) {
 	ctx := sdk.UnwrapSDKContext(goCtx)
 
 	if err := msg.Uncompress(); err != nil {
@@ -344,6 +360,9 @@ func (k msgServer) CoreEval(goCtx context.Context, msg *types.MsgCoreEval) (*typ
 
 func (keeper msgServer) SendChunk(goCtx context.Context, msg *types.MsgSendChunk) (*types.MsgSendChunkResponse, error) {
 	ctx := sdk.UnwrapSDKContext(goCtx)
+	if err := vm.RequireControllerAdmission(ctx, msg); err != nil {
+		return nil, err
+	}
 
 	if err := keeper.validateMsgSendChunk(goCtx, msg); err != nil {
 		return nil, err
@@ -454,6 +473,6 @@ func (keeper msgServer) MaybeFinalizeBundle(ctx sdk.Context, chunkedArtifactId u
 	}
 
 	// Install the bundle now that all the chunks are processed.
-	_, err = keeper.InstallFinishedBundle(ctx, msg)
+	_, err = keeper.installFinishedBundle(ctx, msg)
 	return err
 }

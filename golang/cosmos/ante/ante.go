@@ -61,5 +61,5 @@ func NewAnteHandler(opts HandlerOptions) (sdk.AnteHandler, error) {
 		ibcante.NewRedundantRelayDecorator(opts.IBCKeeper),
 	}
 
-	return sdk.ChainAnteDecorators(anteDecorators...), nil
+	return BindControllerAdmission(sdk.ChainAnteDecorators(anteDecorators...)), nil
 }

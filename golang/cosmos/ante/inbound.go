@@ -89,6 +89,7 @@ func (ia inboundAnte) AnteHandle(ctx sdk.Context, tx sdk.Tx, simulate bool, next
 			return ctx, ErrInboundQueueFull
 		}
 	}
+	recordAdmissionCheck(ctx, msgs, inboundChecked)
 	return next(ctx, tx, simulate)
 }
 
