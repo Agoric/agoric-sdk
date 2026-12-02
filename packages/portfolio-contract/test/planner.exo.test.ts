@@ -1445,7 +1445,7 @@ test('wind-down starts without a delegation and reserves the flow/version', asyn
     ),
     'flow1',
   );
-  t.deepEqual(await getResolvedPlan(), { plan: exitPlan });
+  t.deepEqual(await getResolvedPlan(), { plan: exitPlan, boundSteps: {} });
   t.notThrows(() => portfolio.reader.checkVersion(0, 1));
   await t.throwsAsync(
     planner.startWindDown(1, { policyVersion: 0, rebalanceCount: 1 }, exitPlan),

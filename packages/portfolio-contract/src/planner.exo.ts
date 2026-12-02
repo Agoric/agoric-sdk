@@ -7,6 +7,8 @@ import {
   PortfolioDelegatedClaimRewardsParamsShape,
   PortfolioDelegatedRebalanceParamsShape,
   PortfolioSyncStateShape,
+  PlanObservationsShape as WindDownObservationsShape,
+  type PlanObservations,
   type PortfolioSyncState,
   type FlowKey,
   type FundsFlowPlan,
@@ -67,7 +69,9 @@ export const preparePlanner = (
       portfolioIdShape,
       PortfolioSyncStateShape,
       planCompatShape,
-    ).returns(FlowKeyShape),
+    )
+      .optional(WindDownObservationsShape)
+      .returns(FlowKeyShape),
     resolvePlan: M.call(
       portfolioIdShape,
       flowIdShape,
@@ -104,8 +108,13 @@ export const preparePlanner = (
         portfolioId: number,
         syncState: PortfolioSyncState,
         plan: FundsFlowPlan | MovementDesc[],
+        observations?: PlanObservations,
       ): Promise<FlowKey> {
-        return getPortfolioPlanner(portfolioId).startWindDown(syncState, plan);
+        return getPortfolioPlanner(portfolioId).startWindDown(
+          syncState,
+          plan,
+          observations,
+        );
       },
       resolvePlan(
         portfolioId: number,

@@ -547,6 +547,46 @@ const bindSteps = (
 };
 harden(bindSteps);
 
+/**
+ * Bind operator-supplied wind-down evidence without attestor or mandate checks.
+ * Keep the normal execution checks on configured contracts, tokens and routes.
+ * Unlike an agent plan, the operator may attempt an underfunded step and retry
+ * after settlement. Bind each original index without rewriting plan order.
+ */
+export const bindWindDownPlan = (
+  planOrSteps: FundsFlowPlan | MovementDesc[],
+  observations: PlanObservations,
+  access: BindingDetailAccess,
+): Partial<Record<number, BoundStep>> => {
+  const steps = Array.isArray(planOrSteps) ? planOrSteps : planOrSteps.flow;
+  const bound: Partial<Record<number, BoundStep>> = {};
+  for (const [index, step] of steps.entries()) {
+    if (step.claimRewards || step.swap) {
+      (!step.withdraw && !(step.claimRewards && step.swap)) ||
+        Fail`wind-down reward step cannot combine operations`;
+      const { getEvmContracts, now } = access;
+      if (!getEvmContracts || now === undefined) {
+        throw Fail`wind-down reward binding requires contracts and time`;
+      }
+      bound[index] = step.claimRewards
+        ? bindRewardClaim(
+            step,
+            step.claimRewards,
+            observations,
+            getEvmContracts,
+          )
+        : bindRewardSwap(step, step.swap!, observations, getEvmContracts, now);
+      continue;
+    }
+    if (!step.claimRewards && !step.swap && !step.withdraw) continue;
+    const decoded = decodePlan({ flow: [step] }, observations, access);
+    const binding = bindSteps(decoded.flow, access)[0];
+    if (binding) bound[index] = binding;
+  }
+  return harden(bound);
+};
+harden(bindWindDownPlan);
+
 /** An investment requires principal or shares; rewards alone do not cover it. */
 const hasObservedBalance = (
   place: PortfolioBalancePlaceRef,

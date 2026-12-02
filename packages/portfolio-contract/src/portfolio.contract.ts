@@ -826,6 +826,10 @@ export const contract = async (
     verifyPortfolioObservations,
     timerService,
     windDown: privateArgs.windDown,
+    windDownConfig: {
+      ...defaultFlowConfig,
+      features: { ...defaultFlowConfig?.features, experimentalSwap: true },
+    },
   });
 
   /**
