@@ -476,3 +476,6 @@ replace (
 replace github.com/bytedance/sonic => github.com/bytedance/sonic v1.15.2
 
 replace github.com/bytedance/sonic/loader => github.com/bytedance/sonic/loader v0.5.1
+
+// Admission-bound message execution requires the companion Cosmos SDK changes.
+replace github.com/cosmos/cosmos-sdk => ../../../../../../agoric/forks/cosmos-sdk

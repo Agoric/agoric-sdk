@@ -28,7 +28,7 @@ replace (
 	cosmossdk.io/x/upgrade => github.com/agoric-labs/cosmos-sdk/x/upgrade v0.53.6-alpha.agoric.1
 
 	github.com/cometbft/cometbft => github.com/agoric-labs/cometbft v0.38.21-alpha.agoric.1
-	github.com/cosmos/cosmos-sdk => github.com/agoric-labs/cosmos-sdk v0.53.6-alpha.agoric.1
+	github.com/cosmos/cosmos-sdk => ../../../../../../agoric/forks/cosmos-sdk
 	github.com/cosmos/ibc-apps/middleware/packet-forward-middleware/v10 => github.com/agoric-labs/ibc-apps/middleware/packet-forward-middleware/v10 v10.1.1-alpha.agoric.0
 	github.com/cosmos/ibc-go/e2e => github.com/agoric-labs/ibc-go/e2e v10.5.0-alpha.agoric.4
 	github.com/cosmos/ibc-go/modules/light-clients/08-wasm/v10 => github.com/agoric-labs/ibc-go/modules/light-clients/08-wasm/v10 v10.5.0-alpha.agoric.4
