@@ -1,10 +1,10 @@
-# Return portfolio assets during YMax wind-down
+# Automatic portfolio withdrawals
 
-An opt-in contract upgrade lets holders of the existing planner capability return
-portfolio assets without an owner delegation or an enabled auto-feature. Operators
-can claim rewards, swap them to USDC, withdraw principal, and transfer USDC to the
-registered owner. Execute in batches and retry from fresh observations after each
-flow settles.
+The planner can initiate withdrawals without waiting for an owner transaction.
+An opt-in contract upgrade enables this authority on the existing planner
+capability, independently of owner delegations and auto-features. Plans can claim
+rewards, swap them to USDC, withdraw principal, and transfer USDC to the registered
+owner. Each submission uses the existing asynchronous withdrawal flow.
 
 Part of the [YMax system design](DESIGN-BETA.md). Normal owner and
 [delegated-agent operations](agent-delegation.md) keep their existing checks.
@@ -35,11 +35,11 @@ encoding; it cannot independently establish that YDS identified the right owner.
 An incorrect association sends customer funds to the wrong account.
 
 The mapping is incarnation configuration, not a conversion or a durable ownership
-change. Repeat it on subsequent upgrades while Cosmos exits remain outstanding.
+change. Repeat it on subsequent upgrades while Cosmos withdrawals remain outstanding.
 Do not include a portfolio already converted to EVM. `sourceAccountId` remains
 unset for Cosmos portfolios; owners retain the existing verified conversion path.
 
-## Submit and execute an exit
+## Submit a withdrawal plan
 
 Call the privileged planner's method:
 
@@ -56,7 +56,7 @@ The result is a flow key, **not a settlement receipt**. Follow published flow an
 transaction statuses through completion. A new submission requires the previous
 latest flow to have finished and the current policy version and rebalance count.
 Older stuck flows retain the existing concurrency behavior and need operational
-inspection before an exit.
+inspection before another withdrawal.
 
 `observations` has the existing `PlanObservations` representation, including
 `holdings`, `aaveClaims`, `compoundClaims`, `merklClaims`, and `oneInchSwaps` where
@@ -116,7 +116,7 @@ sequenceDiagram
   Operator->>Storage: Read outcome before planning another submission
 ```
 
-## Settlement and rollout
+## Settlement, retries, and upgrade behavior
 
 A claim, swap, or liquidity-constrained withdrawal can fail after earlier steps
 have succeeded. Inspect actual holdings and transaction settlement before retrying;
@@ -126,13 +126,12 @@ first. Dust may require another exact transfer or may be left deliberately.
 
 This change adds no durable portfolio fields or new flow type. It uses the existing
 `withdraw` flow and existing execution bindings. Existing invocations retain their
-original arguments; only new wind-down invocations enable swaps through their flow
+original arguments; new operator-initiated withdrawals enable swaps through their flow
 configuration. The new Agoric send route is reached only by a `-agoric` step.
 Replay and interrupted-flow behavior still need validation with the release's
 actual upgrade proposal and deployed contract version.
 
 Dry-run on ymax0 before production: review the Cosmos owner mapping, exercise EVM
 and Cosmos payouts, claim and swap rewards, test a partial exit/retry, and verify
-both terminal flow status and recipient balances. Building the deployment proposal,
-changing the UI, and shutting down services are separate operations. Customers
-receiving USDC on Agoric need instructions to move it off-chain.
+both terminal flow status and recipient balances. Deployment-specific proposals and
+execution scripts are supplied separately.

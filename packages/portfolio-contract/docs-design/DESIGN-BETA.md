@@ -1,6 +1,6 @@
 This file contains WIP design for ymax MVP product
 
-For returning customer assets at shutdown, see the [YMax wind-down design](wind-down.md).
+For planner-initiated payouts to portfolio owners, see [automatic portfolio withdrawals](auto-withdraw.md).
 
 ## Design
 
