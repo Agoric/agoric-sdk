@@ -6,6 +6,8 @@ import { makeTracer } from '@agoric/internal';
 import {
   PortfolioDelegatedClaimRewardsParamsShape,
   PortfolioDelegatedRebalanceParamsShape,
+  PortfolioSyncStateShape,
+  type PortfolioSyncState,
   type FlowKey,
   type FundsFlowPlan,
   type PortfolioDelegatedClaimRewardsParams,
@@ -61,6 +63,11 @@ export const preparePlanner = (
   const rebalanceCountShape = M.number();
 
   const PlannerI = M.interface('Planner', {
+    startWindDown: M.callWhen(
+      portfolioIdShape,
+      PortfolioSyncStateShape,
+      planCompatShape,
+    ).returns(FlowKeyShape),
     resolvePlan: M.call(
       portfolioIdShape,
       flowIdShape,
@@ -92,6 +99,14 @@ export const preparePlanner = (
     PlannerI,
     () => ({ etc: undefined }),
     {
+      /** Operator authority, enabled only by a wind-down upgrade. */
+      async startWindDown(
+        portfolioId: number,
+        syncState: PortfolioSyncState,
+        plan: FundsFlowPlan | MovementDesc[],
+      ): Promise<FlowKey> {
+        return getPortfolioPlanner(portfolioId).startWindDown(syncState, plan);
+      },
       resolvePlan(
         portfolioId: number,
         flowId: number,

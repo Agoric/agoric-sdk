@@ -1394,3 +1394,107 @@ test('planner can reject a plan due to insufficient funds', async t => {
     t.is(rebalanceCount, 1, 'rebalanceCount increments as usual');
   }
 });
+
+const makeWindDownTest = (windDown = true) => {
+  const zone = makeHeapZone();
+  const vt = prepareVowTools(zone);
+  const board = makeFakeBoard();
+  const storage = makeFakeStorageKit('published', { sequence: true });
+  let resolvedPlan: unknown;
+  const makePortfolio = preparePortfolioKit(zone, {
+    ...({} as any),
+    usdcBrand: USDC,
+    marshaller: board.getReadonlyMarshaller(),
+    portfoliosNode: storage.rootNode.makeChildNode('portfolios'),
+    vowTools: vt,
+    offerArgsShapes: makeOfferArgsShapes(USDC),
+    windDown,
+    eip155ChainIdToAxelarChain: { '42161': 'Arbitrum' },
+    executePlan: (_seat, _args, _kit, _detail, started) => {
+      resolvedPlan = started!.stepsP;
+      return vt.asVow(() => undefined);
+    },
+  });
+  const portfolio = makePortfolio({
+    portfolioId: 1,
+    sourceAccountId: 'eip155:42161:0x7878787878787878787878787878787878787878',
+  });
+  const planner = preparePlanner(zone, {
+    getPortfolioPlanner: () => portfolio.planner,
+    getPlannerDelegation: () => undefined,
+    shapes: makeOfferArgsShapes(USDC),
+  })();
+  return {
+    portfolio,
+    planner,
+    getResolvedPlan: () => vt.when(resolvedPlan as any),
+  };
+};
+
+const exitPlan = harden([
+  { src: '@Arbitrum', dest: '-Arbitrum', amount: { brand: USDC, value: 100n } },
+]) satisfies MovementDesc[];
+
+test('wind-down starts without a delegation and reserves the flow/version', async t => {
+  const { planner, portfolio, getResolvedPlan } = makeWindDownTest();
+  t.is(
+    await planner.startWindDown(
+      1,
+      { policyVersion: 0, rebalanceCount: 0 },
+      exitPlan,
+    ),
+    'flow1',
+  );
+  t.deepEqual(await getResolvedPlan(), { plan: exitPlan });
+  t.notThrows(() => portfolio.reader.checkVersion(0, 1));
+  await t.throwsAsync(
+    planner.startWindDown(1, { policyVersion: 0, rebalanceCount: 1 }, exitPlan),
+    { message: /already has a running flow/ },
+  );
+  portfolio.reporter.finishFlow(1);
+  t.is(
+    await planner.startWindDown(
+      1,
+      { policyVersion: 0, rebalanceCount: 1 },
+      exitPlan,
+    ),
+    'flow2',
+  );
+});
+
+test('wind-down is opt-in and rejects stale or seat-directed plans before reserving', async t => {
+  await t.throwsAsync(
+    makeWindDownTest(false).planner.startWindDown(
+      1,
+      { policyVersion: 0, rebalanceCount: 0 },
+      exitPlan,
+    ),
+    { message: /wind-down is not enabled/ },
+  );
+  const { planner, portfolio } = makeWindDownTest();
+  await t.throwsAsync(
+    planner.startWindDown(1, { policyVersion: 1, rebalanceCount: 0 }, exitPlan),
+    { message: /expected policyVersion/ },
+  );
+  await t.throwsAsync(
+    planner.startWindDown(1, { policyVersion: 0, rebalanceCount: 0 }, [
+      { src: '@agoric', dest: '<Cash>', amount: { brand: USDC, value: 100n } },
+    ]),
+    { message: /cannot use a seat/ },
+  );
+  await t.throwsAsync(
+    planner.startWindDown(1, { policyVersion: 0, rebalanceCount: 0 }, [
+      { ...exitPlan[0], dest: '-Base' },
+    ]),
+    { message: /does not match flow chain/ },
+  );
+  t.notThrows(() => portfolio.reader.checkVersion(0, 0));
+  t.is(
+    await planner.startWindDown(
+      1,
+      { policyVersion: 0, rebalanceCount: 0 },
+      exitPlan,
+    ),
+    'flow1',
+  );
+});
