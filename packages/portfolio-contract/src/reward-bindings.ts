@@ -5,6 +5,7 @@
  * @see {@link bindRewardSwap}
  * @see {@link vetRewardSwapBudgets}
  */
+import { partialMap } from '@agoric/internal/src/js-utils.js';
 import { sameEvmAddress } from '@agoric/orchestration/src/utils/address.js';
 import {
   getMinAmountOutForSlippage,
@@ -137,33 +138,17 @@ export const getProtectedSwapTokens = (
   if (!usdc || !aaveUSDC || !compound) {
     throw Fail`protected token configuration is incomplete for ${q(chain)}`;
   }
-  const instrumentTokens = keys(PoolPlaces).flatMap(instrument => {
+  const instrumentTokens = partialMap(keys(PoolPlaces), instrument => {
     const { chainName } = PoolPlaces[instrument as keyof typeof PoolPlaces];
-    const address =
-      chainName === chain
-        ? contracts![instrument as keyof EVMContractAddresses]
-        : undefined;
-    return typeof address === 'string' ? [address as EvmAddress] : [];
+    return chainName === chain
+      ? (contracts![instrument as keyof EVMContractAddresses] as
+          | EvmAddress
+          | undefined)
+      : undefined;
   });
   return harden([usdc, aaveUSDC, compound, ...instrumentTokens]);
 };
 harden(getProtectedSwapTokens);
-
-/** Identity of what a claim collects, to reject duplicate claims. */
-export const claimIdentity = (bound: ClaimBoundStep): string => {
-  const token = makeTokenIdKey(bound.tokenId);
-  switch (bound.protocol) {
-    case 'aave':
-      return `aave:${bound.src}:${token}`;
-    case 'compound':
-      // A Compound claim collects everything owed, whatever the token.
-      return `compound:${bound.src}`;
-    case 'merkl':
-      return `merkl:${bound.account}:${token}`;
-    default:
-      throw Fail`unknown claim protocol ${q(bound)}`;
-  }
-};
 
 /**
  * Derive a reward claim from the signed evidence a plan step selects.
@@ -176,12 +161,17 @@ export const claimIdentity = (bound: ClaimBoundStep): string => {
  * @throws {Error} if the selected evidence does not exist, does not match
  *   the step, or requires contracts that are not configured
  */
-export const bindRewardClaim = (
-  move: Pick<MovementDesc, 'src' | 'dest' | 'amount'>,
-  selector: ClaimRewardsSelector,
-  observations: PlanObservations,
-  getEvmContracts: GetEvmContracts,
-): ClaimBoundStep => {
+export const bindRewardClaim = ({
+  move,
+  selector,
+  observations,
+  getEvmContracts,
+}: {
+  move: Pick<MovementDesc, 'src' | 'dest' | 'amount'>;
+  selector: ClaimRewardsSelector;
+  observations: PlanObservations;
+  getEvmContracts: GetEvmContracts;
+}): ClaimBoundStep => {
   const { src, dest, amount } = move;
   const { protocol, index } = selector;
   // Claims guarantee no proceeds, so they never fund other movements.
@@ -203,38 +193,28 @@ export const bindRewardClaim = (
       dest === `@${chain}` ||
         Fail`${q(protocol)} claim from ${q(src)} must go to ${q(`@${chain}`)}, not ${q(dest)}`;
       const contracts = getEvmContracts(chain);
+      const base = {
+        kind: 'claimRewards',
+        src: instrument,
+        account: `@${chain}`,
+        tokenId,
+        expectedAmount,
+      } as const;
       if (protocol === 'aave') {
         const controller = contracts?.aaveRewardsController;
         const asset = contracts?.aaveUSDC;
         if (!controller || !asset) {
           throw Fail`Aave rewards not configured for ${q(chain)}`;
         }
-        return harden({
-          kind: 'claimRewards',
-          protocol,
-          src: instrument,
-          account: `@${chain}`,
-          controller,
-          asset,
-          tokenId,
-          expectedAmount,
-        });
+        return harden({ ...base, protocol, controller, asset });
+      } else {
+        const controller = contracts?.compoundRewardsController;
+        const comet = contracts?.compound;
+        if (!controller || !comet) {
+          throw Fail`Compound rewards not configured for ${q(chain)}`;
+        }
+        return harden({ ...base, protocol, controller, comet });
       }
-      const controller = contracts?.compoundRewardsController;
-      const comet = contracts?.compound;
-      if (!controller || !comet) {
-        throw Fail`Compound rewards not configured for ${q(chain)}`;
-      }
-      return harden({
-        kind: 'claimRewards',
-        protocol,
-        src: instrument,
-        account: `@${chain}`,
-        controller,
-        comet,
-        tokenId,
-        expectedAmount,
-      });
     }
     case 'merkl': {
       const { evidenceKey } = rewardClaimProtocols[protocol];
@@ -284,17 +264,23 @@ harden(bindRewardClaim);
  * observations. Whether the account holds enough of them is checked
  * separately, across all swaps of the plan ({@link vetRewardSwapBudgets}).
  *
- * @param now current time, in seconds since the epoch
  * @throws {Error} if the instructions don't exist, don't match the step, or
  *   violate swap policy
  */
-export const bindRewardSwap = (
-  move: Pick<MovementDesc, 'src' | 'dest' | 'amount'>,
-  selector: SwapSelector,
-  observations: PlanObservations,
-  getEvmContracts: GetEvmContracts,
-  now: bigint,
-): SwapBoundStep => {
+export const bindRewardSwap = ({
+  move,
+  selector,
+  observations,
+  getEvmContracts,
+  now,
+}: {
+  move: Pick<MovementDesc, 'src' | 'dest' | 'amount'>;
+  selector: SwapSelector;
+  observations: PlanObservations;
+  getEvmContracts: GetEvmContracts;
+  /** current time, in seconds since the epoch */
+  now: bigint;
+}): SwapBoundStep => {
   const { src, dest, amount } = move;
   const { provider, index } = selector;
   provider === '1inch' || Fail`unsupported swap provider ${q(provider)}`;
@@ -327,10 +313,9 @@ export const bindRewardSwap = (
   }
   sameEvmAddress(tokenOut, usdc) ||
     Fail`swap tokenOut ${q(tokenOut)} is not the configured USDC of ${q(chain)}`;
-  for (const token of getProtectedSwapTokens(chain, contracts)) {
-    !sameEvmAddress(tokenIn, token) ||
-      Fail`swap tokenIn ${q(tokenIn)} is a protected token of ${q(chain)}`;
-  }
+  const unswappables = getProtectedSwapTokens(chain, contracts);
+  unswappables.every(token => !sameEvmAddress(tokenIn, token)) ||
+    Fail`swap tokenIn ${q(tokenIn)} is a protected token of ${q(chain)}`;
   amountIn > 0n || Fail`swap amountIn must be positive`;
   // Partial fills would only guarantee a proportional minimum.
   flags === 0n || Fail`swap flags must be 0, not ${q(flags)}`;
@@ -340,8 +325,11 @@ export const bindRewardSwap = (
   minAmountOut >= leastMinimum ||
     Fail`swap minAmountOut ${q(minAmountOut)} is below ${q(leastMinimum)} for quotedAmountOut ${q(quotedAmountOut)} with slippageBps ${q(slippageBps)}`;
   minAmountOut > 0n || Fail`swap minAmountOut must be positive`;
-  now < expiresAt ||
-    Fail`swap instructions expired at ${q(expiresAt)}; now ${q(now)}`;
+  if (!(now < expiresAt)) {
+    const isoTime = (epochSeconds: bigint) =>
+      new Date(Number(epochSeconds) * 1000).toISOString();
+    throw Fail`swap instructions expired at ${q(expiresAt)} (${q(isoTime(expiresAt))}); now ${q(now)} (${q(isoTime(now))})`;
+  }
   amount.value === minAmountOut ||
     Fail`swap step amount ${q(amount.value)} must be its minAmountOut ${q(minAmountOut)}`;
   return harden({
@@ -361,6 +349,22 @@ export const bindRewardSwap = (
   });
 };
 harden(bindRewardSwap);
+
+/** Identity of what a claim collects, to reject duplicate claims. */
+export const claimIdentity = (bound: ClaimBoundStep): string => {
+  const token = makeTokenIdKey(bound.tokenId);
+  switch (bound.protocol) {
+    case 'aave':
+      return `aave:${bound.src}:${token}`;
+    case 'compound':
+      // A Compound claim collects everything owed, whatever the token.
+      return `compound:${bound.src}`;
+    case 'merkl':
+      return `merkl:${bound.account}:${token}`;
+    default:
+      throw Fail`unknown claim protocol ${q(bound)}`;
+  }
+};
 
 const budgetKey = (account: EvmAccountRef, tokenId: string) =>
   `${account}:${makeTokenIdKey(tokenId)}`;
@@ -523,32 +527,37 @@ export const assertRewardBinding = (
   getEvmContracts: GetEvmContracts,
 ): void => {
   const { src, dest, amount } = move;
-  if (bound.kind === 'claimRewards') {
-    (move.claimRewards?.protocol === bound.protocol &&
-      !move.swap &&
-      amount.value === 0n &&
-      dest === bound.account &&
-      src === ('src' in bound ? bound.src : bound.account)) ||
-      Fail`claim evidence does not match movement ${q(src)} -> ${q(dest)}`;
-    const chain = evmChainOf(bound.account);
-    isClaimConfigured(bound, getEvmContracts(chain)) ||
-      Fail`${q(bound.protocol)} claim configuration no longer matches on ${q(chain)}`;
-    return;
-  }
-  (move.swap?.provider === bound.provider &&
-    !move.claimRewards &&
-    src === bound.account &&
-    dest === bound.account &&
-    amount.value === bound.minAmountOut) ||
-    Fail`swap instructions do not match movement ${q(src)} -> ${q(dest)}`;
   const chain = evmChainOf(bound.account);
   const contracts = getEvmContracts(chain);
-  (sameEvmAddress(bound.router, contracts?.oneInchRouter) &&
-    sameEvmAddress(bound.tokenOut, contracts?.usdc)) ||
-    Fail`swap configuration no longer matches on ${q(chain)}`;
-  for (const token of getProtectedSwapTokens(chain, contracts)) {
-    !sameEvmAddress(bound.tokenIn, token) ||
-      Fail`swap tokenIn ${q(bound.tokenIn)} is a protected token of ${q(chain)}`;
+  switch (bound.kind) {
+    case 'claimRewards': {
+      (move.claimRewards?.protocol === bound.protocol &&
+        !move.swap &&
+        amount.value === 0n &&
+        dest === bound.account &&
+        src === ('src' in bound ? bound.src : bound.account)) ||
+        Fail`claim evidence does not match movement ${q(src)} -> ${q(dest)}`;
+      isClaimConfigured(bound, contracts) ||
+        Fail`${q(bound.protocol)} claim configuration no longer matches on ${q(chain)}`;
+      break;
+    }
+    case 'swap': {
+      (move.swap?.provider === bound.provider &&
+        !move.claimRewards &&
+        src === bound.account &&
+        dest === bound.account &&
+        amount.value === bound.minAmountOut) ||
+        Fail`swap instructions do not match movement ${q(src)} -> ${q(dest)}`;
+      (sameEvmAddress(bound.router, contracts?.oneInchRouter) &&
+        sameEvmAddress(bound.tokenOut, contracts?.usdc)) ||
+        Fail`swap configuration no longer matches on ${q(chain)}`;
+      const unswappables = getProtectedSwapTokens(chain, contracts);
+      unswappables.every(token => !sameEvmAddress(bound.tokenIn, token)) ||
+        Fail`swap tokenIn ${q(bound.tokenIn)} is a protected token of ${q(chain)}`;
+      break;
+    }
+    default:
+      throw Fail`unsupported bound step kind ${q((bound as { kind: unknown }).kind)}`;
   }
 };
 harden(assertRewardBinding);
