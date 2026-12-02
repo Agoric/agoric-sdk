@@ -13,6 +13,7 @@ import (
 	sdkmath "cosmossdk.io/math"
 	storetypes "cosmossdk.io/store/types"
 	abci "github.com/cometbft/cometbft/abci/types"
+	"github.com/cosmos/cosmos-sdk/baseapp"
 	baseapptestutil "github.com/cosmos/cosmos-sdk/baseapp/testutil"
 	codecaddress "github.com/cosmos/cosmos-sdk/codec/address"
 	"github.com/cosmos/cosmos-sdk/runtime"
@@ -107,6 +108,32 @@ func TestAdmissionRejectsReentryAndRetainedContexts(t *testing.T) {
 	_, err := env.execute(t, msg)
 	require.NoError(t, err)
 	_, err = env.msgServer.InstallBundle(retained, msg)
+	require.ErrorIs(t, err, vm.ErrControllerAdmissionRequired)
+}
+
+func TestAdmissionTracksEachMessageOccurrence(t *testing.T) {
+	env := setupMsgServerTest(t, false)
+	env.admission.priority = true
+	env.storage.EXPECT().HasEntry(gomock.Any(), gomock.Any()).Return(true).AnyTimes()
+	env.storage.EXPECT().PushQueueItem(gomock.Any(), "highPriorityQueue", gomock.Any()).Return(nil).Times(2)
+	msg := types.NewMsgWalletSpendAction(submitAddr, "{}")
+	_, err := env.execute(t, msg, msg)
+	require.NoError(t, err, "two admitted occurrences of the same pointer need independent receipts")
+	require.Equal(t, 2, env.admission.charges)
+}
+
+func TestAdmissionVerifierCannotMintExecutionAuthority(t *testing.T) {
+	env := setupMsgServerTest(t, false)
+	msg := types.NewMsgInstallBundle("{}", submitAddr)
+	ctx := vm.WithControllerAdmission(env.ctx, func(vm.ControllerAdmissionMsg, int) bool { return true })
+	ctx = ctx.WithValue(baseapp.TxMsgIdxContextKey, 0)
+	_, err := env.msgServer.InstallBundle(ctx, msg)
+	require.ErrorIs(t, err, vm.ErrControllerAdmissionRequired)
+	// The hybrid router invokes the same guarded method, without granting a
+	// top-level dispatch scope to an arbitrary router caller.
+	hybrid := env.app.MsgServiceRouter().HybridHandlerByMsgName("agoric.swingset.MsgInstallBundle")
+	require.NotNil(t, hybrid)
+	err = hybrid(ctx, msg, &types.MsgInstallBundleResponse{})
 	require.ErrorIs(t, err, vm.ErrControllerAdmissionRequired)
 }
 

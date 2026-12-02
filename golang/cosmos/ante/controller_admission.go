@@ -54,6 +54,9 @@ func recordAdmissionCheck(ctx sdk.Context, msgs []sdk.Msg, check admissionCheck)
 	}
 	receipts.mu.Lock()
 	defer receipts.mu.Unlock()
+	if receipts.sealed {
+		return
+	}
 	for i, msg := range msgs {
 		if _, ok := msg.(vm.ControllerAdmissionMsg); ok && i < len(receipts.msgs) && receipts.msgs[i] == msg {
 			receipts.checks[i] |= check
