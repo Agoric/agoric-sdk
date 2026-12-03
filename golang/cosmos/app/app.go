@@ -519,7 +519,8 @@ func NewAgoricApp(
 	// it must not repeat signatures, account sequences, or transaction fees.
 	inboundDecorator := appante.NewInboundDecorator(app.SwingSetKeeper)
 	admissionDecorator := appante.NewAdmissionDecorator(app.SwingSetKeeper)
-	app.AuthzKeeper = app.AuthzKeeper.WithAnteHandler(sdk.ChainAnteDecorators(inboundDecorator, admissionDecorator))
+	accountAdmission := sdk.ChainAnteDecorators(inboundDecorator, admissionDecorator)
+	app.AuthzKeeper = app.AuthzKeeper.WithAnteHandler(accountAdmission)
 
 	app.SwingStoreExportsHandler = *swingsetkeeper.NewSwingStoreExportsHandler(
 		app.Logger(),
@@ -678,7 +679,7 @@ func NewAgoricApp(
 		app.MsgServiceRouter(),
 		app.GRPCQueryRouter(),
 		authtypes.NewModuleAddress(govtypes.ModuleName).String(),
-	)
+	).WithAnteHandler(accountAdmission)
 
 	icaHostIBCModule := icahost.NewIBCModule(app.ICAHostKeeper)
 	icaModule := ica.NewAppModule(nil, &app.ICAHostKeeper)
@@ -712,7 +713,7 @@ func NewAgoricApp(
 		app.BaseApp.MsgServiceRouter(),
 		app.BaseApp.GRPCQueryRouter(),
 		app.AccountKeeper,
-	)
+	).WithAnteHandler(accountAdmission)
 	app.vlocalchainPort = app.AgdServer.MustRegisterPortHandler(
 		"vlocalchain",
 		vlocalchain.NewReceiver(app.VlocalchainKeeper),

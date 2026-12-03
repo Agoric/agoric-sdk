@@ -13,6 +13,7 @@ import (
 	"github.com/cosmos/gogoproto/proto"
 
 	storetypes "cosmossdk.io/store/types"
+	"github.com/cosmos/cosmos-sdk/baseapp/approval"
 	"github.com/cosmos/cosmos-sdk/codec"
 	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -30,6 +31,7 @@ type Keeper struct {
 	msgRouter   types.MsgRouter
 	queryRouter types.GRPCQueryRouter
 	acctKeeper  types.AccountKeeper
+	anteHandler sdk.AnteHandler
 }
 
 // NewKeeper creates a new dIBC Keeper instance
@@ -223,15 +225,23 @@ func (k Keeper) ExecuteTx(origCtx sdk.Context, addr string, msgs []sdk.Msg) ([]i
 	// writeCache is called only if all msgs succeed, performing state transitions atomically
 	cacheCtx, writeCache := origCtx.CacheContext()
 
-	for i, msg := range msgs {
-		protoAny, err := k.executeMsg(cacheCtx, msg)
-		if err != nil {
-			return nil, err
-		}
-
-		if err = k.cdc.UnpackAny(protoAny, &resps[i]); err != nil {
-			return nil, err
-		}
+	// Admission and message effects share this existing batch cache. Response
+	// unpacking remains inside the batch, before any writes reach origCtx.
+	_, _, err := approval.RunMsgs(cacheCtx, messageTx{msgs: msgs, cdc: k.cdc},
+		origCtx.ExecMode() == sdk.ExecModeSimulate, k.anteHandler,
+		func(ctx sdk.Context, msg sdk.Msg, index int) (*sdk.Result, error) {
+			result, err := k.executeMsg(ctx, msg)
+			if err != nil {
+				return nil, err
+			}
+			if err := k.cdc.UnpackAny(result.MsgResponses[0], &resps[index]); err != nil {
+				return nil, err
+			}
+			return result, nil
+		},
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	// NOTE: The context returned by CacheContext() creates a new EventManager, so events must be correctly propagated back to the current context
@@ -243,7 +253,7 @@ func (k Keeper) ExecuteTx(origCtx sdk.Context, addr string, msgs []sdk.Msg) ([]i
 
 // Attempts to get the message handler from the router and if found will then execute the message.
 // If the message execution is successful, the proto marshaled message response will be returned.
-func (k Keeper) executeMsg(ctx sdk.Context, msg sdk.Msg) (*codectypes.Any, error) {
+func (k Keeper) executeMsg(ctx sdk.Context, msg sdk.Msg) (*sdk.Result, error) {
 	handler := k.msgRouter.Handler(msg)
 	if handler == nil {
 		return nil, fmt.Errorf("invalid message route for msg %s", sdk.MsgTypeURL(msg))
@@ -267,7 +277,7 @@ func (k Keeper) executeMsg(ctx sdk.Context, msg sdk.Msg) (*codectypes.Any, error
 		return nil, fmt.Errorf("got nil Msg response for msg %s", sdk.MsgTypeURL(msg))
 	}
 
-	return msgResponse, nil
+	return res, nil
 }
 
 // AllocateAddress returns an sdk.AccAddress derived using a host module account
