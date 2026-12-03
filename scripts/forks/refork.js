@@ -365,7 +365,10 @@ Example: ${EXAMPLE}`);
     return { stderr: result.stderr, stdout: result.stdout };
   };
   const gitStdout = async (argsList, options = {}) => {
-    const result = await git(argsList, options);
+    const result = await git(argsList, {
+      ...options,
+      env: { ...(options?.env || process.env), PAGER: 'cat' },
+    });
     return `${result.stdout ?? ''}`.trim();
   };
   const gitDiffWithExcludes = async (leftRef, rightRef) => {
@@ -417,7 +420,7 @@ Example: ${EXAMPLE}`);
       while (true) {
         const conflicts = await gitStdout([
           'diff',
-          '---exit-code',
+          '--exit-code',
           '--name-only',
           '--diff-filter=U',
         ]);
@@ -494,52 +497,28 @@ Example: ${EXAMPLE}`);
     const mergeForkExists = await refExists(mergeFork);
 
     const diffUpstreamStat = diffUpstreamExists
-      ? await gitStdout([
-          'diff',
-          '--no-pager',
-          '--stat',
-          targetRef,
-          diffUpstream,
-        ])
+      ? await gitStdout(['diff', '--stat', targetRef, diffUpstream])
       : '';
     const diffUpstreamPatch = diffUpstreamExists
-      ? await gitStdout(['diff', '--no-pager', targetRef, diffUpstream])
+      ? await gitStdout(['diff', targetRef, diffUpstream])
       : '';
     const diffUpstreamFiles = diffUpstreamExists
-      ? await gitStdout([
-          'diff',
-          '--no-pager',
-          '--name-only',
-          targetRef,
-          diffUpstream,
-        ])
+      ? await gitStdout(['diff', '--name-only', targetRef, diffUpstream])
       : '';
     const remainingDiffUpstream =
       diffUpstreamExists && !mergeInProgress
-        ? await gitStdout([
-            'diff',
-            '--no-pager',
-            '--name-status',
-            targetRef,
-            diffUpstream,
-          ])
+        ? await gitStdout(['diff', '--name-status', targetRef, diffUpstream])
         : '';
     const forkBasePatch = await gitDiffWithExcludes(baseRef, forkBranch);
 
     const diffMergeStat = mergeForkExists
-      ? await gitStdout(['diff', '--no-pager', '--stat', forkBranch, mergeFork])
+      ? await gitStdout(['diff', '--stat', forkBranch, mergeFork])
       : '';
     const diffMergePatch = mergeForkExists
       ? await gitDiffWithExcludes(targetRef, mergeFork)
       : '';
     const mergeFiles = mergeForkExists
-      ? await gitStdout([
-          'diff',
-          '--no-pager',
-          '--name-only',
-          forkBranch,
-          mergeFork,
-        ])
+      ? await gitStdout(['diff', '--name-only', forkBranch, mergeFork])
       : '';
 
     return {
