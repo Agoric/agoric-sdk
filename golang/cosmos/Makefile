@@ -61,6 +61,10 @@ node-compile-gyp:
 		npm run build:gyp; \
 	fi
 
+embargo: go.work
+	if sed 's!//.*!!' go.work | grep -Fq '=> ../embargo/cometbft'; then rsync --exclude=.git -auvr --delete ../../../forks/cometbft ../embargo; fi
+	if sed 's!//.*!!' go.work | grep -Fq '=> ../embargo/cosmos-sdk'; then rsync --exclude=.git -auvr --delete ../../../forks/cosmos-sdk ../embargo; fi
+
 compile-agd: go.sum
 	go build -v $(MOD_READONLY) $(BUILD_FLAGS) -buildmode=exe -o build/agd ./cmd/agd
 
