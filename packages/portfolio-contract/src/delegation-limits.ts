@@ -570,13 +570,19 @@ export const bindWindDownPlan = (
         throw Fail`wind-down reward binding requires contracts and time`;
       }
       bound[index] = step.claimRewards
-        ? bindRewardClaim(
-            step,
-            step.claimRewards,
+        ? bindRewardClaim({
+            move: step,
+            selector: step.claimRewards,
             observations,
             getEvmContracts,
-          )
-        : bindRewardSwap(step, step.swap!, observations, getEvmContracts, now);
+          })
+        : bindRewardSwap({
+            move: step,
+            selector: step.swap!,
+            observations,
+            getEvmContracts,
+            now,
+          });
       continue;
     }
     if (!step.claimRewards && !step.swap && !step.withdraw) continue;
