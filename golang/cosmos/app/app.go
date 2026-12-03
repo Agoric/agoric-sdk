@@ -514,9 +514,9 @@ func NewAgoricApp(
 	)
 	app.swingsetPort = app.AgdServer.MustRegisterPortHandler("swingset", swingset.NewPortHandler(app.SwingSetKeeper))
 
-	// Share the admission check instances between top-level auth and authorized
-	// MsgExec constituents. Authz performs grant checks before this narrow chain;
-	// it must not repeat signatures, account sequences, or transaction fees.
+	// Share the admission check instances between top-level auth, authorized
+	// MsgExec constituents, ICA host batches, and local account batches. Each
+	// account loop authenticates before this narrow admission-only chain.
 	inboundDecorator := appante.NewInboundDecorator(app.SwingSetKeeper)
 	admissionDecorator := appante.NewAdmissionDecorator(app.SwingSetKeeper)
 	accountAdmission := sdk.ChainAnteDecorators(inboundDecorator, admissionDecorator)

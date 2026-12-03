@@ -251,8 +251,8 @@ func (k Keeper) ExecuteTx(origCtx sdk.Context, addr string, msgs []sdk.Msg) ([]i
 	return resps, nil
 }
 
-// Attempts to get the message handler from the router and if found will then execute the message.
-// If the message execution is successful, the proto marshaled message response will be returned.
+// executeMsg routes one message, propagates its events, and validates its
+// response before returning the SDK result to the shared batch dispatcher.
 func (k Keeper) executeMsg(ctx sdk.Context, msg sdk.Msg) (*sdk.Result, error) {
 	handler := k.msgRouter.Handler(msg)
 	if handler == nil {

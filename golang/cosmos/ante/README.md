@@ -72,8 +72,9 @@ callers that already bind their antehandler with `BindControllerAdmission` or
 `approval.DecorateAnteHandler` are supported too. Manual loops can still use those
 lower-level APIs with `RunMsg`.
 
-Agoric configures authz before module registration with the same inbound and VM
-admission decorator instances used by the parent chain. The loop behind
+Agoric configures authz, the ICA host, and local chain accounts before module,
+IBC, or VM port registration with the same inbound and VM admission decorator
+instances used by the parent chain. The loop behind
 `MsgExec` preserves its grant-before-dispatch order: after each constituent's
 grant check, it runs the shared helper for that constituent with the narrow
 admission chain. Earlier constituents can still affect later grants. Context
@@ -81,11 +82,27 @@ changes, including the shared inbound budget, carry between constituents. Authz
 does not repeat top-level signatures, sequence increments, or transaction fees.
 Its existing `authz_msg_index` events and response data are preserved.
 
-The SDK authz keeper's `WithAnteHandler` hook supplies that admission chain.
-Without it, authz still creates fresh scopes, but issues no policy receipts.
-ICA, LCA, governance, and other unaware loops continue to fail closed for
-protected messages while their ordinary Cosmos messages execute. A wrapper
-transaction can pass CheckTx and fail when a protected inner message executes.
+All three account keepers expose `WithAnteHandler` for this narrow admission
+chain. Without it, they still create fresh scopes but issue no policy receipts.
+Governance and other unaware loops continue to fail closed for protected messages
+while ordinary Cosmos messages execute. A wrapper transaction can pass CheckTx
+and fail when a protected inner message executes.
+
+The ICA host and `x/vlocalchain` keep their existing atomic batch boundaries:
+
+- ICA checks the channel, ICA account signer, and message allowlist before
+  creating its batch cache. Admission and message dispatch run together inside
+  that cache. Only a completely successful batch writes the cache. Its existing
+  response aggregation and cache write before response marshalling remain intact.
+- LCA performs stateless validation and account-signer authentication before its
+  cache. Admission, message dispatch, and response unpacking all run inside the
+  cache. An unpacking failure rolls back admission and message writes too. Its
+  event propagation and final cache write remain at their existing boundaries.
+
+Unlike BaseApp's independently committed transaction ante effects, neither account
+loop commits admission effects separately from message effects. Simulation mode
+is forwarded to admission while each loop retains its existing cache-write policy;
+the enclosing caller controls persistence of simulated work.
 
 ## Shared inbound allowance
 
@@ -129,8 +146,8 @@ The proofs live only in execution contexts. There are no protobuf fields,
 persistent records, parameters, or state migrations. This changes consensus
 execution behavior and must activate at a coordinated chain upgrade.
 
-Both `go.mod` and `go.work` replace Cosmos SDK with the relative path to the
-companion checkout. From `golang/cosmos`, run:
+Both `go.mod` and `go.work` replace Cosmos SDK and IBC Go with relative paths
+to their companion checkouts. From `golang/cosmos`, run:
 
 ```sh
 go test ./ante ./vm/... ./x/swingset/... ./x/vlocalchain/... ./app
