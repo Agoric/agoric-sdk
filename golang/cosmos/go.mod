@@ -479,3 +479,6 @@ replace github.com/bytedance/sonic/loader => github.com/bytedance/sonic/loader v
 
 // Admission-bound message execution requires the companion Cosmos SDK changes.
 replace github.com/cosmos/cosmos-sdk => ../../../../../../agoric/forks/cosmos-sdk
+
+// ICA admission uses the companion IBC host changes.
+replace github.com/cosmos/ibc-go/v10 => ../../../../../../agoric/forks/ibc-go
