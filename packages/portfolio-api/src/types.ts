@@ -88,6 +88,8 @@ export type EvmAccountRef = `@${AxelarChain}`;
  */
 export type AssetPlaceRef =
   | `<${SeatKeyword}>`
+  /** Upgrade-registered Agoric owner address, for operator wind-down only. */
+  | '-agoric'
   | LocalChainAccountRef
   | DepositFromChainRef
   | WithdrawToChainRef

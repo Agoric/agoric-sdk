@@ -5610,3 +5610,24 @@ for (const [src, field] of [
     );
   });
 }
+
+test('Cosmos wind-down sends USDC to the upgrade recipient without a payout seat', async t => {
+  const recipient = 'agoric1winddownowner' as const;
+  const { orch, ctx, inertSeat, offer } = mocks({}, {}, recipient);
+  const kit = await ctx.makePortfolioKit();
+  const amount = make(USDC, 100n);
+  const plan: MovementDesc[] = [{ src: '@agoric', dest: '-agoric', amount }];
+  const started = kit.manager.startFlow({
+    type: 'withdraw',
+    toChain: 'agoric',
+    amount,
+  });
+  kit.manager.resolveExecutionPlan(started.flowId, harden({ plan }));
+  await executePlan(orch, ctx, inertSeat, {}, kit, undefined, started);
+  t.like(
+    offer.log.filter(e => e._method === 'send'),
+    [{ toAccount: { value: recipient }, amount }],
+  );
+  t.true(inertSeat.hasExited());
+  t.is(kit.reader.getSourceAccountId(), undefined);
+});

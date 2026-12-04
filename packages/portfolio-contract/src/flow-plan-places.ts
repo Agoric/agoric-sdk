@@ -18,6 +18,8 @@ export type FlowPlanContext = {
   flowType: FlowDetail['type'];
   /** Whether the portfolio was opened from EVM (has a `sourceAccountId`) */
   isEvmPortfolio: boolean;
+  /** A withdrawal to an upgrade-registered Cosmos owner, without a seat. */
+  agoricWindDown?: boolean;
   /** EVM chain of the owner's deposit, for EVM deposit flows */
   fromChain?: string;
   /** EVM chain of the owner's withdrawal, for EVM withdraw flows */
@@ -105,6 +107,14 @@ export const vetFlowPlanPlaces = (
 ): void => {
   const steps = Array.isArray(planOrSteps) ? planOrSteps : planOrSteps.flow;
   for (const { src, dest } of steps) {
+    src !== '-agoric' || Fail`-agoric cannot be a source`;
+    if (dest === '-agoric') {
+      (context.agoricWindDown &&
+        !context.isEvmPortfolio &&
+        context.flowType === 'withdraw' &&
+        context.toChain === 'agoric') ||
+        Fail`-agoric requires an Agoric wind-down withdrawal`;
+    }
     vetInstrumentAccountChain({ src, dest });
     const srcKeyword = getKeywordOfPlaceRef(src);
     if (srcKeyword) {
