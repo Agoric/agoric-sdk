@@ -293,29 +293,30 @@ const decodePlan = (
         throw Fail`reward claims and swaps are not supported here`;
       }
       if (claimRewards) {
-        const bound = bindRewardClaim(
-          movement,
-          claimRewards,
+        const bound = bindRewardClaim({
+          move: movement,
+          selector: claimRewards,
           observations,
           getEvmContracts,
-        );
+        });
         return { kind: 'claimRewards', src, dest: bound.account, bound };
+      } else {
+        const bound = bindRewardSwap({
+          move: movement,
+          selector: swap!,
+          observations,
+          getEvmContracts,
+          now,
+        });
+        return {
+          kind: 'swap',
+          src: bound.account,
+          dest: bound.account,
+          amount,
+          debitValueUusd: 0n,
+          bound,
+        };
       }
-      const bound = bindRewardSwap(
-        movement,
-        swap!,
-        observations,
-        getEvmContracts,
-        now,
-      );
-      return {
-        kind: 'swap',
-        src: bound.account,
-        dest: bound.account,
-        amount,
-        debitValueUusd: 0n,
-        bound,
-      };
     }
     src !== dest ||
       Fail`allocation plan does not support self-movement at ${q(src)}`;

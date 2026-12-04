@@ -580,11 +580,12 @@ const assertOneInchSwaps: (
     if (slippageBps > 10_000) {
       throw RangeError(`[${label}] invalid slippageBps: ${slippageBps}`);
     }
-    // The EIP-712 layer checks that it is hex bytes.
-    const suffixBytes = (swap.calldataSuffix.length - 2) / 2;
-    if (suffixBytes > MAX_ONE_INCH_CALLDATA_SUFFIX_BYTES) {
+    // The EIP-712 layer checks that `calldataSuffix` is a "0x"-prefixed
+    // hexadecimal byte string.
+    const suffixByteCount = (swap.calldataSuffix.length - 2) / 2;
+    if (suffixByteCount > MAX_ONE_INCH_CALLDATA_SUFFIX_BYTES) {
       throw RangeError(
-        `[${label}] calldataSuffix of ${suffixBytes} bytes exceeds ${MAX_ONE_INCH_CALLDATA_SUFFIX_BYTES}`,
+        `[${label}] calldataSuffix of ${suffixByteCount} bytes exceeds ${MAX_ONE_INCH_CALLDATA_SUFFIX_BYTES}`,
       );
     }
   });

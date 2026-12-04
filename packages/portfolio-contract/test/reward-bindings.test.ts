@@ -85,12 +85,12 @@ test('Aave and Compound claims bind to their instrument and configuration', t =>
     ],
   });
   t.deepEqual(
-    bindRewardClaim(
-      claimMove('Aave_Ethereum', '@Ethereum'),
-      { protocol: 'aave', index: 0 },
-      obs,
+    bindRewardClaim({
+      move: claimMove('Aave_Ethereum', '@Ethereum'),
+      selector: { protocol: 'aave', index: 0 },
+      observations: obs,
       getEvmContracts,
-    ),
+    }),
     {
       kind: 'claimRewards',
       protocol: 'aave',
@@ -103,12 +103,12 @@ test('Aave and Compound claims bind to their instrument and configuration', t =>
     },
   );
   t.deepEqual(
-    bindRewardClaim(
-      claimMove('Compound_Ethereum', '@Ethereum'),
-      { protocol: 'compound', index: 0 },
-      obs,
+    bindRewardClaim({
+      move: claimMove('Compound_Ethereum', '@Ethereum'),
+      selector: { protocol: 'compound', index: 0 },
+      observations: obs,
       getEvmContracts,
-    ),
+    }),
     {
       kind: 'claimRewards',
       protocol: 'compound',
@@ -163,22 +163,22 @@ test('Aave and Compound claims bind to their instrument and configuration', t =>
   for (const [name, move, index, message, contracts] of bad) {
     t.throws(
       () =>
-        bindRewardClaim(
+        bindRewardClaim({
           move,
-          { protocol: 'aave', index },
-          obs,
-          contracts ?? getEvmContracts,
-        ),
+          selector: { protocol: 'aave', index },
+          observations: obs,
+          getEvmContracts: contracts ?? getEvmContracts,
+        }),
       { message },
       name,
     );
   }
   t.throws(
     () =>
-      bindRewardClaim(
-        claimMove('Aave_Ethereum', '@Ethereum'),
-        { protocol: 'compound', index: 0 },
-        observations({
+      bindRewardClaim({
+        move: claimMove('Aave_Ethereum', '@Ethereum'),
+        selector: { protocol: 'compound', index: 0 },
+        observations: observations({
           compoundClaims: [
             {
               instrumentId: 'Aave_Ethereum',
@@ -188,7 +188,7 @@ test('Aave and Compound claims bind to their instrument and configuration', t =>
           ],
         }),
         getEvmContracts,
-      ),
+      }),
     { message: /requires a "Compound" instrument, not "Aave_Ethereum"/ },
   );
 });
@@ -196,12 +196,12 @@ test('Aave and Compound claims bind to their instrument and configuration', t =>
 test('Merkl claims are account-scoped, expecting their increment', t => {
   const obs = observations({ merklClaims: [merklClaim] });
   t.deepEqual(
-    bindRewardClaim(
-      claimMove('@Ethereum'),
-      { protocol: 'merkl', index: 0 },
-      obs,
+    bindRewardClaim({
+      move: claimMove('@Ethereum'),
+      selector: { protocol: 'merkl', index: 0 },
+      observations: obs,
       getEvmContracts,
-    ),
+    }),
     {
       kind: 'claimRewards',
       protocol: 'merkl',
@@ -262,12 +262,12 @@ test('Merkl claims are account-scoped, expecting their increment', t => {
   for (const [name, move, specimen, message] of bad) {
     t.throws(
       () =>
-        bindRewardClaim(
+        bindRewardClaim({
           move,
-          { protocol: 'merkl', index: 0 },
-          specimen,
+          selector: { protocol: 'merkl', index: 0 },
+          observations: specimen,
           getEvmContracts,
-        ),
+        }),
       { message },
       name,
     );
@@ -281,23 +281,23 @@ test('1inch swaps bind to configured USDC output and minimums', t => {
     move = swapMove(instructions.minAmountOut),
     now = NOW,
   ) =>
-    bindRewardSwap(
+    bindRewardSwap({
       move,
-      { provider: '1inch', index: 0 },
-      observations({
+      selector: { provider: '1inch', index: 0 },
+      observations: observations({
         oneInchSwaps: [{ ...swapInstructions, ...instructions }],
       }),
       getEvmContracts,
       now,
-    );
+    });
   t.deepEqual(
-    bindRewardSwap(
-      swapMove(),
-      { provider: '1inch', index: 0 },
-      obs,
+    bindRewardSwap({
+      move: swapMove(),
+      selector: { provider: '1inch', index: 0 },
+      observations: obs,
       getEvmContracts,
-      NOW,
-    ),
+      now: NOW,
+    }),
     {
       kind: 'swap',
       provider: '1inch',
@@ -372,13 +372,13 @@ test('1inch swaps bind to configured USDC output and minimums', t => {
   }
   t.throws(
     () =>
-      bindRewardSwap(
-        swapMove(),
-        { provider: '0x' as any, index: 0 },
-        obs,
+      bindRewardSwap({
+        move: swapMove(),
+        selector: { provider: '0x' as any, index: 0 },
+        observations: obs,
         getEvmContracts,
-        NOW,
-      ),
+        now: NOW,
+      }),
     { message: /unsupported swap provider "0x"/ },
   );
 });
@@ -396,10 +396,10 @@ test('signed swaps cannot spend principal or cash tokens', t => {
     for (const spelling of [tokenIn, tokenIn.toLowerCase()]) {
       t.throws(
         () =>
-          bindRewardSwap(
-            swapMove(),
-            { provider: '1inch', index: 0 },
-            observations({
+          bindRewardSwap({
+            move: swapMove(),
+            selector: { provider: '1inch', index: 0 },
+            observations: observations({
               holdings: [holding('claimed-reward', 10n ** 30n, spelling)],
               oneInchSwaps: [
                 {
@@ -411,8 +411,8 @@ test('signed swaps cannot spend principal or cash tokens', t => {
               ],
             }),
             getEvmContracts,
-            NOW,
-          ),
+            now: NOW,
+          }),
         { message: /is a protected token of "Ethereum"/ },
         `${name}: ${spelling}`,
       );
@@ -441,13 +441,16 @@ test('protected tokens fail closed without their configuration', t => {
   }
   t.throws(
     () =>
-      bindRewardSwap(
-        swapMove(),
-        { provider: '1inch', index: 0 },
-        observations({ oneInchSwaps: [swapInstructions] }),
-        chain => ({ ...contractsMock[chain], aaveUSDC: undefined }),
-        NOW,
-      ),
+      bindRewardSwap({
+        move: swapMove(),
+        selector: { provider: '1inch', index: 0 },
+        observations: observations({ oneInchSwaps: [swapInstructions] }),
+        getEvmContracts: chain => ({
+          ...contractsMock[chain],
+          aaveUSDC: undefined,
+        }),
+        now: NOW,
+      }),
     { message: /protected token configuration is incomplete/ },
   );
 });
