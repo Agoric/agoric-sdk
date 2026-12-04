@@ -10,6 +10,7 @@ import type { ZCF } from '@agoric/zoe';
 import { makeHeapZone } from '@agoric/zone';
 import {
   PortfolioPlannerAgent,
+  type FundsFlowPlan,
   type PlanObservations,
   type PortfolioDelegatedClaimRewardsParams,
   type PortfolioSyncState,
@@ -1394,3 +1395,394 @@ test('planner can reject a plan due to insufficient funds', async t => {
     t.is(rebalanceCount, 1, 'rebalanceCount increments as usual');
   }
 });
+
+const makeWindDownTest = (windDown = true, evmOwner = true) => {
+  const zone = makeHeapZone();
+  const vt = prepareVowTools(zone);
+  const board = makeFakeBoard();
+  const storage = makeFakeStorageKit('published.ymax0', { sequence: true });
+  let resolvedPlan: unknown;
+  let executionConfig: unknown;
+  const windDownConfig = {
+    features: { experimentalSwap: true, useProgressTracker: true },
+  };
+  const makePortfolio = preparePortfolioKit(zone, {
+    ...({} as any),
+    usdcBrand: USDC,
+    marshaller: board.getReadonlyMarshaller(),
+    portfoliosNode: storage.rootNode.makeChildNode('portfolios'),
+    vowTools: vt,
+    offerArgsShapes: makeOfferArgsShapes(USDC),
+    windDown,
+    windDownConfig,
+    contracts: contractsMock,
+    eip155ChainIdToAxelarChain: { '42161': 'Arbitrum' },
+    executePlan: (_seat, _args, _kit, _detail, started, config) => {
+      executionConfig = config;
+      resolvedPlan = started!.stepsP;
+      return vt.asVow(() => undefined);
+    },
+  });
+  const portfolio = makePortfolio({
+    portfolioId: 1,
+    ...(evmOwner && {
+      sourceAccountId:
+        'eip155:42161:0x7878787878787878787878787878787878787878' as const,
+    }),
+  });
+  const planner = preparePlanner(zone, {
+    getPortfolioPlanner: () => portfolio.planner,
+    getPlannerDelegation: () => undefined,
+    shapes: makeOfferArgsShapes(USDC),
+  })();
+  return {
+    portfolio,
+    planner,
+    getResolvedPlan: () => vt.when(resolvedPlan as any),
+    getExecutionConfig: () => executionConfig,
+    getStatus: async () => {
+      await eventLoopIteration();
+      return makeStorageTools(storage).getPortfolioStatus(1);
+    },
+    provideRewardAccount: async () => {
+      provideEthereumAccount(portfolio, vt);
+      portfolio.manager.resolveAccount(portfolio.reader.getGMPInfo('Ethereum'));
+      await eventLoopIteration();
+    },
+  };
+};
+
+const exitPlan = harden([
+  { src: '@Arbitrum', dest: '-Arbitrum', amount: { brand: USDC, value: 100n } },
+]) satisfies MovementDesc[];
+
+test('wind-down starts without a delegation and reserves the flow/version', async t => {
+  const { planner, portfolio, getResolvedPlan, getExecutionConfig, getStatus } =
+    makeWindDownTest();
+  t.is(
+    await planner.startWindDown(
+      1,
+      { policyVersion: 0, rebalanceCount: 0 },
+      'withdraw',
+      exitPlan,
+    ),
+    'flow1',
+  );
+  t.deepEqual(await getResolvedPlan(), { plan: exitPlan, boundSteps: {} });
+  t.like((await getStatus()).flowsRunning, {
+    flow1: {
+      type: 'withdraw',
+      amount: { brand: USDC, value: 100n },
+      toChain: 'Arbitrum',
+    },
+  });
+  t.deepEqual(getExecutionConfig(), {
+    features: { experimentalSwap: true, useProgressTracker: true },
+  });
+  t.notThrows(() => portfolio.reader.checkVersion(0, 1));
+  await t.throwsAsync(
+    planner.startWindDown(
+      1,
+      { policyVersion: 0, rebalanceCount: 1 },
+      'withdraw',
+      exitPlan,
+    ),
+    { message: /already has a running flow/ },
+  );
+  portfolio.reporter.finishFlow(1);
+  t.is(
+    await planner.startWindDown(
+      1,
+      { policyVersion: 0, rebalanceCount: 1 },
+      'withdraw',
+      exitPlan,
+    ),
+    'flow2',
+  );
+});
+
+test('wind-down is opt-in and rejects stale or seat-directed plans before reserving', async t => {
+  await t.throwsAsync(
+    makeWindDownTest(false).planner.startWindDown(
+      1,
+      { policyVersion: 0, rebalanceCount: 0 },
+      'withdraw',
+      exitPlan,
+    ),
+    { message: /wind-down is not enabled/ },
+  );
+  const { planner, portfolio } = makeWindDownTest();
+  await t.throwsAsync(
+    planner.startWindDown(
+      1,
+      { policyVersion: 1, rebalanceCount: 0 },
+      'withdraw',
+      exitPlan,
+    ),
+    { message: /expected policyVersion/ },
+  );
+  await t.throwsAsync(
+    planner.startWindDown(
+      1,
+      { policyVersion: 0, rebalanceCount: 0 },
+      'withdraw',
+      [
+        {
+          src: '@agoric',
+          dest: '<Cash>',
+          amount: { brand: USDC, value: 100n },
+        },
+      ],
+    ),
+    { message: /cannot use a seat/ },
+  );
+  await t.throwsAsync(
+    planner.startWindDown(
+      1,
+      { policyVersion: 0, rebalanceCount: 0 },
+      'withdraw',
+      [{ ...exitPlan[0], dest: '-Base' }],
+    ),
+    { message: /does not match flow chain/ },
+  );
+  t.notThrows(() => portfolio.reader.checkVersion(0, 0));
+  t.is(
+    await planner.startWindDown(
+      1,
+      { policyVersion: 0, rebalanceCount: 0 },
+      'withdraw',
+      exitPlan,
+    ),
+    'flow1',
+  );
+});
+
+for (const ordered of [false, true]) {
+  test(`wind-down rejects instrument deposits before reserving a flow (${ordered ? 'ordered plan' : 'array'})`, async t => {
+    const { planner, portfolio } = makeWindDownTest();
+    const steps: MovementDesc[] = [
+      {
+        src: '@Arbitrum',
+        dest: 'Aave_Arbitrum',
+        amount: { brand: USDC, value: 100n },
+      },
+    ];
+    const plan = ordered
+      ? { flow: steps, order: [[0, []]] as [number, number[]][] }
+      : steps;
+    const syncState = { policyVersion: 0, rebalanceCount: 0 };
+    await t.throwsAsync(planner.startWindDown(1, syncState, 'withdraw', plan), {
+      message: /plan cannot add positions.*Aave_Arbitrum/,
+    });
+    t.notThrows(() => portfolio.reader.checkVersion(0, 0));
+    t.is(
+      await planner.startWindDown(1, syncState, 'withdraw', exitPlan),
+      'flow1',
+    );
+  });
+}
+
+const windDownSync = harden({ policyVersion: 0, rebalanceCount: 0 });
+
+test('wind-down cosmos rebalance exits and claims without a payout', async t => {
+  const {
+    planner,
+    provideRewardAccount,
+    getResolvedPlan,
+    getExecutionConfig,
+    getStatus,
+  } = makeWindDownTest(true, false);
+  await provideRewardAccount();
+  const params = makeMerklClaimParams(windDownSync);
+  const { observations } = await fakeVerifyObservations(
+    params.signedObservations,
+  );
+  const plan = harden({
+    flow: [
+      {
+        src: 'Aave_Ethereum',
+        dest: '@Ethereum',
+        amount: { brand: USDC, value: 100n },
+      },
+      ...params.plan.flow,
+    ],
+  }) satisfies FundsFlowPlan;
+  t.is(
+    await planner.startWindDown(
+      1,
+      windDownSync,
+      'rebalance',
+      plan,
+      observations,
+    ),
+    'flow1',
+  );
+  t.like((await getStatus()).flowsRunning, { flow1: { type: 'rebalance' } });
+  t.like(await getResolvedPlan(), {
+    plan,
+    boundSteps: { 1: { kind: 'claimRewards', protocol: 'merkl' } },
+  });
+  t.deepEqual(getExecutionConfig(), {
+    features: { experimentalSwap: true, useProgressTracker: true },
+  });
+});
+
+test('wind-down cosmos claimRewards records the caller-selected type', async t => {
+  const { planner, provideRewardAccount, getStatus } = makeWindDownTest(
+    true,
+    false,
+  );
+  await provideRewardAccount();
+  const params = makeMerklClaimParams(windDownSync);
+  const { observations } = await fakeVerifyObservations(
+    params.signedObservations,
+  );
+  t.is(
+    await planner.startWindDown(
+      1,
+      windDownSync,
+      'claimRewards',
+      params.plan,
+      observations,
+    ),
+    'flow1',
+  );
+  t.like((await getStatus()).flowsRunning, { flow1: { type: 'claimRewards' } });
+});
+
+test('wind-down rejects payouts outside withdraw and non-reward claimRewards steps', async t => {
+  const { planner, portfolio } = makeWindDownTest();
+  for (const type of ['rebalance', 'claimRewards'] as const) {
+    await t.throwsAsync(
+      planner.startWindDown(1, windDownSync, type, exitPlan),
+      { message: /not allowed in.*flow/ },
+    );
+  }
+  await t.throwsAsync(
+    planner.startWindDown(1, windDownSync, 'claimRewards', [
+      {
+        src: 'Aave_Ethereum',
+        dest: '@Ethereum',
+        amount: { brand: USDC, value: 100n },
+      },
+    ]),
+    { message: /claimRewards.*only.*reward/ },
+  );
+  await t.throwsAsync(planner.startWindDown(1, windDownSync, 'withdraw', []), {
+    message: /positive.*payout/,
+  });
+  t.notThrows(() => portfolio.reader.checkVersion(0, 0));
+  t.is(
+    await planner.startWindDown(1, windDownSync, 'withdraw', exitPlan),
+    'flow1',
+  );
+});
+
+test('wind-down cosmos withdraw rejects EVM payouts and seats without reserving', async t => {
+  const { planner, portfolio } = makeWindDownTest(true, false);
+  await t.throwsAsync(
+    planner.startWindDown(1, windDownSync, 'withdraw', exitPlan),
+    { message: /requires an EVM portfolio/ },
+  );
+  for (const type of ['rebalance', 'claimRewards', 'withdraw'] as const) {
+    await t.throwsAsync(
+      planner.startWindDown(1, windDownSync, type, [
+        {
+          src: '@agoric',
+          dest: '<Cash>',
+          amount: { brand: USDC, value: 100n },
+        },
+      ]),
+    );
+  }
+  t.notThrows(() => portfolio.reader.checkVersion(0, 0));
+  t.is(await planner.startWindDown(1, windDownSync, 'rebalance', []), 'flow1');
+});
+
+test('wind-down reward steps require existing accounts and positions', async t => {
+  const { planner, portfolio, provideRewardAccount } = makeWindDownTest();
+  const params = makeMerklClaimParams(windDownSync);
+  const { observations } = await fakeVerifyObservations(
+    params.signedObservations,
+  );
+  await t.throwsAsync(
+    planner.startWindDown(
+      1,
+      windDownSync,
+      'claimRewards',
+      params.plan,
+      observations,
+    ),
+    { message: /requires an existing.*account/ },
+  );
+  await t.throwsAsync(
+    planner.startWindDown(1, windDownSync, 'claimRewards', [
+      {
+        src: '@Ethereum',
+        dest: '@Ethereum',
+        amount: { brand: USDC, value: 0n },
+        swap: { provider: '1inch', index: 0 },
+      },
+    ]),
+    { message: /requires an existing.*account/ },
+  );
+  await provideRewardAccount();
+  await t.throwsAsync(
+    planner.startWindDown(
+      1,
+      windDownSync,
+      'rebalance',
+      {
+        flow: [
+          {
+            ...params.plan.flow[0],
+            src: 'Aave_Ethereum',
+            claimRewards: { protocol: 'aave', index: 0 },
+          },
+        ],
+      },
+      observations,
+    ),
+    { message: /requires an existing.*position/ },
+  );
+  t.notThrows(() => portfolio.reader.checkVersion(0, 0));
+  t.is(
+    await planner.startWindDown(
+      1,
+      windDownSync,
+      'claimRewards',
+      params.plan,
+      observations,
+    ),
+    'flow1',
+  );
+});
+
+for (const type of ['rebalance', 'claimRewards', 'withdraw'] as const) {
+  test(`wind-down ${type} rejects deposit places at either end`, async t => {
+    const { planner, portfolio } = makeWindDownTest();
+    for (const depositPlace of ['+agoric', '+Arbitrum'] as const) {
+      for (const depositIsSource of [true, false]) {
+        const movement = {
+          src: depositIsSource ? depositPlace : '@Arbitrum',
+          dest: depositIsSource ? '@Arbitrum' : depositPlace,
+          amount: { brand: USDC, value: 1n },
+        } satisfies MovementDesc;
+        await t.throwsAsync(
+          planner.startWindDown(
+            1,
+            windDownSync,
+            type,
+            type === 'withdraw' ? [movement, ...exitPlan] : [movement],
+          ),
+          { message: /cannot use a deposit place/ },
+        );
+      }
+    }
+    t.notThrows(() => portfolio.reader.checkVersion(0, 0));
+    t.is(
+      await planner.startWindDown(1, windDownSync, 'withdraw', exitPlan),
+      'flow1',
+    );
+  });
+}

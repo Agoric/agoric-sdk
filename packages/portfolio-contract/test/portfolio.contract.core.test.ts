@@ -76,6 +76,8 @@ test('contract feature flags are published in vstorage', async t => {
     { defaultFlowConfig: null, 'features.experimentalSwap': true },
     { experimentalSwap: true },
   );
+  await checkFeatures({ 'features.windDown': true }, { windDown: true });
+  await checkFeatures({ 'features.windDown': false }, { windDown: false });
 });
 
 test('open portfolio with USDN position', async t => {

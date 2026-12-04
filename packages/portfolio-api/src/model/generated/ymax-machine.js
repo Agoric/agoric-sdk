@@ -53,15 +53,14 @@ export const ymaxMachine = {
       states: {
         transaction_defined: {
           description:
-            'User specifies their portfolio offer in a transaction (usually in the Ymax web UI)',
+            'User specifies their portfolio offer in a transaction (usually in the Ymax web UI). After a wind-down upgrade opts in, a holder of the planner capability may initiate a rebalance, reward claim, or EVM owner withdrawal without an owner offer or delegation.',
           meta: {
             row: 'Cosmos Realm',
           },
           on: {
             'transaction.signed': {
               target: 'transaction_committed',
-              description:
-                'User signed a transaction with the offer and broadcast it',
+              description: 'Requester signs and broadcasts the transaction',
             },
           },
         },
@@ -76,6 +75,11 @@ export const ymaxMachine = {
               description:
                 'Agoric contract machinery forwards it from smart-wallet bridge to the Portfolio Contract',
               target: 'flow_inited',
+            },
+            'transaction.wind_down': {
+              description:
+                'Planner-initiated wind-down (startWindDown) records the flow and its steps together; no separate planning round',
+              target: 'planned',
             },
           },
         },

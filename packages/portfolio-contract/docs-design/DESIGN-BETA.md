@@ -1,5 +1,7 @@
 This file contains WIP design for ymax MVP product
 
+For planner-initiated payouts to portfolio owners, see [automatic portfolio withdrawals](auto-withdraw.md).
+
 ## Design
 
 ```mermaid
