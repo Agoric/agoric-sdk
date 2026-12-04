@@ -103,6 +103,8 @@ import {
   vetAllocationPlan,
   vetRewardPlan,
   vetObservationPlaces,
+  vetNoNewPositions,
+  bindWindDownPlan,
 } from './delegation-limits.ts';
 import type { EVMContractAddresses } from './portfolio.contract.ts';
 import { type LocalAccount, type NobleAccount } from './portfolio.flows.js';
@@ -500,6 +502,8 @@ export const preparePortfolioKit = (
     deliverDelegation,
     verifyPortfolioObservations,
     timerService,
+    windDown = false,
+    windDownConfig,
   }: {
     executePlan: (
       seat: ZCFSeat,
@@ -553,6 +557,8 @@ export const preparePortfolioKit = (
     ) => Promise<void>;
     verifyPortfolioObservations: PortfolioObservationsVerifier;
     timerService: ERemote<TimerService>;
+    windDown?: boolean;
+    windDownConfig?: FlowConfig;
   },
 ) => {
   const planBindingAddresses = {
@@ -1225,6 +1231,74 @@ export const preparePortfolioKit = (
         },
       },
       planner: {
+        /** Start an operator-supplied exit without an owner delegation. */
+        async startWindDown(
+          syncState: PortfolioSyncState,
+          plan: FundsFlowPlan | MovementDesc[],
+          observations: PlanObservations = { balances: {}, instrumentTvls: {} },
+        ): Promise<FlowKey> {
+          windDown || Fail`wind-down is not enabled`;
+          await null;
+          const { reader, manager, planner } = this.facets;
+          reader.checkVersion(
+            syncState.policyVersion,
+            syncState.rebalanceCount,
+          );
+          const steps = Array.isArray(plan) ? plan : plan.flow;
+          vetNoNewPositions({}, plan);
+          const sourceAccountId =
+            this.state.sourceAccountId ??
+            Fail`wind-down requires an EVM portfolio`;
+          const { reference } = parseAccountId(sourceAccountId);
+          const toChain = eip155ChainIdToAxelarChain[reference as `${number}`];
+          toChain || Fail`unsupported wind-down source chain ${q(reference)}`;
+          const amount = AmountMath.make(
+            usdcBrand,
+            steps.reduce(
+              (sum, step) =>
+                sum + (step.dest === `-${toChain}` ? step.amount.value : 0n),
+              0n,
+            ),
+          );
+          const detail: FlowDetail = { type: 'withdraw', amount, toChain };
+          const now = steps.some(step => step.swap)
+            ? (await E(timerService).getCurrentTimestamp()).absValue
+            : 0n;
+          // The clock read yields; recheck the owner policy and submission count.
+          reader.checkVersion(
+            syncState.policyVersion,
+            syncState.rebalanceCount,
+          );
+          const boundSteps = bindWindDownPlan(plan, observations, {
+            ...planBindingAddresses,
+            now,
+          });
+          // No user owns a payout seat on this path.
+          for (const step of steps) {
+            (!step.src.startsWith('<') && !step.dest.startsWith('<')) ||
+              Fail`wind-down cannot use a seat`;
+          }
+          vetFlowPlanPlaces(flowPlanContext(detail, true), plan);
+          insistLatestFlowFinished(this.state);
+          const startedFlow = manager.startFlow(detail);
+          planner.submitVersion(
+            syncState.policyVersion,
+            syncState.rebalanceCount,
+          );
+          manager.resolveExecutionPlan(
+            startedFlow.flowId,
+            harden({ plan, boundSteps }),
+          );
+          void executePlan(
+            inertSeat,
+            {},
+            this.facets,
+            undefined,
+            startedFlow,
+            windDownConfig,
+          );
+          return `flow${startedFlow.flowId}`;
+        },
         validateAndCommitPlanPolicy(
           flowId: number,
           observations: PlanObservations | undefined,
