@@ -403,6 +403,8 @@ export type PortfolioPrivateArgs = OrchestrationPowers & {
    * rejected.
    */
   observationAttestor?: `0x${string}`;
+  /** Grant existing planner holders authority to wind down any portfolio. */
+  windDown?: boolean;
 };
 
 export const privateArgsShape: TypedPattern<PortfolioPrivateArgs> =
@@ -428,6 +430,7 @@ export const privateArgsShape: TypedPattern<PortfolioPrivateArgs> =
       postalService: M.remotable('PostalService'),
       postalServiceInstance: M.remotable('PostalServiceInstance'),
       observationAttestor: M.string(),
+      windDown: M.boolean(),
     },
     {},
   );
@@ -822,6 +825,11 @@ export const contract = async (
     deliverDelegation,
     verifyPortfolioObservations,
     timerService,
+    windDown: privateArgs.windDown,
+    windDownConfig: {
+      ...defaultFlowConfig,
+      features: { ...defaultFlowConfig?.features, experimentalSwap: true },
+    },
   });
 
   /**

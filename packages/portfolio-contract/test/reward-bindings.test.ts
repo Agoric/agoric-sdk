@@ -21,6 +21,7 @@ import {
   type RewardBoundStep,
 } from '../src/reward-bindings.ts';
 import { contractsMock } from './mocks.ts';
+import { bindWindDownPlan } from '../src/delegation-limits.ts';
 
 const { brand: USDC } = makeIssuerKit('USDC');
 const usdc = (value: bigint) => AmountMath.make(USDC, value);
@@ -631,5 +632,58 @@ test('a reward may be claimed only once per plan', t => {
       vetRewardSwapBudgets([compound(REWARD), compound(OTHER_REWARD)], [], {}),
     { message: /duplicate reward claim "compound:Compound_Ethereum"/ },
     'a Compound claim collects every token owed',
+  );
+});
+
+test('wind-down binds unsigned rewards and unfunded swaps at original indexes', t => {
+  const flow: MovementDesc[] = [
+    { src: '@Ethereum', dest: '-Ethereum', amount: usdc(1n) },
+    {
+      ...claimMove('@Ethereum'),
+      claimRewards: { protocol: 'merkl', index: 0 },
+    },
+    { ...swapMove(), swap: { provider: '1inch', index: 0 } },
+  ];
+  const obs = observations({
+    merklClaims: [merklClaim],
+    oneInchSwaps: [swapInstructions],
+  });
+  const bindings = bindWindDownPlan(flow, obs, { getEvmContracts, now: NOW });
+  t.deepEqual(Object.keys(bindings), ['1', '2']);
+  t.like(bindings[1], {
+    kind: 'claimRewards',
+    protocol: 'merkl',
+    account: '@Ethereum',
+    distributor: eth.merkleDistributor,
+  });
+  t.like(bindings[2], {
+    kind: 'swap',
+    router: eth.oneInchRouter,
+    tokenOut: eth.usdc,
+    amountIn: swapInstructions.amountIn,
+  });
+  t.throws(
+    () =>
+      bindWindDownPlan(
+        flow,
+        observations({
+          merklClaims: [{ ...merklClaim, distributor: REWARD }],
+          oneInchSwaps: [swapInstructions],
+        }),
+        { getEvmContracts, now: NOW },
+      ),
+    { message: /distributor/ },
+  );
+  t.throws(
+    () =>
+      bindWindDownPlan(
+        flow,
+        observations({
+          merklClaims: [merklClaim],
+          oneInchSwaps: [{ ...swapInstructions, tokenIn: eth.usdc }],
+        }),
+        { getEvmContracts, now: NOW },
+      ),
+    { message: /protected token/ },
   );
 });

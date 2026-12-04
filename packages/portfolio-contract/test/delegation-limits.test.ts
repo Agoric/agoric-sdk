@@ -16,6 +16,7 @@ import type {
 } from '@agoric/portfolio-api';
 import { chainOf, isInstrumentId } from '@agoric/portfolio-api/src/places.js';
 import {
+  bindWindDownPlan,
   assertMandateForAllocation,
   assertMandateForPlanObservations,
   vetObservationPlaces,
@@ -2981,3 +2982,90 @@ for (const src of ['Aave_Ethereum', 'Compound_Ethereum'] as const) {
     });
   });
 }
+
+for (const maximum of [true, false]) {
+  test(`wind-down binds observed ${maximum ? 'maximum' : 'explicit'} shares at the original index`, t => {
+    const { instrument, observations, movement } =
+      makeMorphoMaximumWithdrawalCase();
+    const step = maximum
+      ? movement
+      : { ...movement, withdraw: { amountOfShares: 20n } };
+    const binding = bindWindDownPlan(
+      {
+        flow: [
+          {
+            src: '@Ethereum',
+            dest: '@Arbitrum',
+            amount: { brand: USDC, value: 100n },
+          },
+          step,
+        ],
+        order: [
+          [1, []],
+          [0, [1]],
+        ],
+      },
+      observations,
+      {
+        getVaultAddress: () => holdingTokens.vault,
+        hasMinimumRedemptionContracts: () => true,
+      },
+    );
+    t.deepEqual(binding, {
+      1: {
+        kind: 'redeemShares',
+        src: instrument,
+        vaultAddress: holdingTokens.vault,
+        shares: maximum ? 50n : 20n,
+      },
+    });
+    t.throws(
+      () =>
+        bindWindDownPlan(
+          [step],
+          { balances: {}, instrumentTvls: {} },
+          { getVaultAddress: () => holdingTokens.vault },
+        ),
+      { message: /requires one observed share holding/ },
+    );
+  });
+}
+
+test('wind-down maximum principal withdrawal binds observed amount and configured addresses', t => {
+  const src = 'Aave_Ethereum';
+  const step: MovementDesc = {
+    src,
+    dest: '@Ethereum',
+    amount: { brand: USDC, value: 0n },
+    withdraw: { max: true },
+  };
+  const observations = makeHoldingObservations([
+    makeHolding({
+      place: src,
+      kind: 'principal',
+      amount: 123n,
+      valueUusd: 123n,
+    }),
+  ]);
+  const access = {
+    getProtocolAddress: () => holdingTokens.vault,
+    getUsdcTokenId: () => holdingTokens.usdc,
+  };
+  t.deepEqual(bindWindDownPlan([step], observations, access), {
+    0: {
+      kind: 'withdrawMax',
+      src,
+      protocolAddress: holdingTokens.vault,
+      tokenAddress: holdingTokens.usdc,
+      amount: 123n,
+    },
+  });
+  t.throws(
+    () =>
+      bindWindDownPlan([step], observations, {
+        ...access,
+        getUsdcTokenId: () => holdingTokens.otherVault,
+      }),
+    { message: /observed principal token does not match configured USDC/ },
+  );
+});
