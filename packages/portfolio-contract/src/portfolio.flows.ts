@@ -819,6 +819,7 @@ const getAssetPlaceRefKind = (
 ): 'pos' | 'accountId' | 'depositAddr' | 'withdrawAddr' | 'seat' => {
   if (keys(PoolPlaces).includes(ref)) return 'pos';
   if (getKeywordOfPlaceRef(ref)) return 'seat';
+  if (ref === '-agoric') return 'withdrawAddr';
   if (getChainNameOfPlaceRef(ref)) return 'accountId';
   // +agoric or +Arbitrum etc. - all deposit sources
   if (ref.startsWith('+')) return 'depositAddr';
@@ -829,6 +830,7 @@ const getAssetPlaceRefKind = (
 type Way =
   | { how: 'localTransfer' }
   | { how: 'withdrawToSeat' }
+  | { how: 'withdrawToAgoric' }
   | { how: 'send' }
   | { how: 'IBC'; src: 'agoric'; dest: 'noble' }
   | { how: 'IBC'; src: 'noble'; dest: 'agoric' }
@@ -925,6 +927,11 @@ export const wayFromSrcToDest = (moveDesc: MovementDesc): Way => {
           return { how: 'withdrawToSeat' };
 
         case 'withdrawAddr': {
+          if (dest === '-agoric') {
+            srcChain === 'agoric' ||
+              Fail`-agoric withdrawal must come from @agoric`;
+            return { how: 'withdrawToAgoric' };
+          }
           const destChain = getWithdrawChainOfPlaceRef(dest);
           assert(destChain);
 
@@ -1337,6 +1344,25 @@ const stepFlow = async (
     traceMove('plan', { move, way });
     const { amount } = move;
     switch (way.how) {
+      case 'withdrawToAgoric': {
+        const recipient = kit.reader.getAgoricWindDownRecipient();
+        recipient || Fail`Agoric wind-down recipient is not registered`;
+        todo.push({
+          how: 'withdrawToAgoric',
+          amount,
+          src: move.src,
+          dest: move.dest,
+          apply: async ({ agoric }, _tracer, ...optsArgs) => {
+            await agoric.lca.send(
+              harden({ ...agoric.lca.getAddress(), value: recipient! }),
+              amount,
+              ...optsArgs,
+            );
+            return {};
+          },
+        });
+        break;
+      }
       case 'localTransfer': {
         const src = { seat, keyword: 'Deposit' };
         const amounts = harden({ Deposit: amount });

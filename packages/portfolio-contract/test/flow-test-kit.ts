@@ -154,6 +154,7 @@ export interface MockLogEvent {
 export const mocks = (
   errs: Record<string, Error | Map<string, Error>> = {},
   give: ProposalType['openPortfolio']['give'] = {},
+  windDownRecipient?: Bech32Address,
 ) => {
   const throwIfErr = (key: string, name: string = '') => {
     let err = errs[key];
@@ -584,6 +585,8 @@ export const mocks = (
     eip155ChainIdToAxelarChain,
     contracts: contractsMock,
     walletBytecode: ctx1.walletBytecode,
+    windDown: !!windDownRecipient,
+    getAgoricWindDownRecipient: () => windDownRecipient,
     ...(null as any),
   });
   const makePortfolioKitGuest = (opts?: { sourceAccountId?: AccountId }) =>

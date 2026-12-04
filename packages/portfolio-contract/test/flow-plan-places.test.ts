@@ -184,3 +184,27 @@ test('instrument steps stay on the instrument chain', t => {
     }
   }
 });
+
+test('Agoric owner destination is only admitted for a registered Cosmos exit', t => {
+  const flow = [step('@agoric', '-agoric')];
+  const context: FlowPlanContext = {
+    flowType: 'withdraw',
+    isEvmPortfolio: false,
+    toChain: 'agoric',
+    agoricWindDown: true,
+  };
+  t.notThrows(() => vetFlowPlanPlaces(context, flow));
+  for (const overrides of [
+    { agoricWindDown: false },
+    { isEvmPortfolio: true },
+    { flowType: 'rebalance' as const },
+    { toChain: 'Arbitrum' },
+  ]) {
+    t.throws(() => vetFlowPlanPlaces({ ...context, ...overrides }, flow), {
+      message: /Agoric wind-down withdrawal/,
+    });
+  }
+  t.throws(() => vetFlowPlanPlaces(context, [step('-agoric', '@agoric')]), {
+    message: /cannot be a source/,
+  });
+});
