@@ -372,6 +372,7 @@ const EXPERIMENTAL_SWAP_CONTRACT_FEATURE = `${CONTRACT_FEATURE_PREFIX}experiment
 const contractFeatureArgShapes = harden({
   [`${CONTRACT_FEATURE_PREFIX}agenticPlanning`]: M.boolean(),
   [EXPERIMENTAL_SWAP_CONTRACT_FEATURE]: ExperimentalSwapShape,
+  [`${CONTRACT_FEATURE_PREFIX}windDown`]: M.boolean(),
 });
 
 export type PortfolioPrivateArgs = OrchestrationPowers & {
@@ -388,6 +389,8 @@ export type PortfolioPrivateArgs = OrchestrationPowers & {
   defaultFlowConfig?: FlowConfig | null;
   'features.agenticPlanning'?: boolean;
   'features.experimentalSwap'?: boolean;
+  /** Grant existing planner holders authority to unwind portfolios and pay EVM owners. */
+  'features.windDown'?: boolean;
   // Keep new private args optional: seemingly small breaking changes in
   // startup configuration often turn out to be expensive across upgrade,
   // bootstrap, and test paths.
@@ -403,8 +406,6 @@ export type PortfolioPrivateArgs = OrchestrationPowers & {
    * rejected.
    */
   observationAttestor?: `0x${string}`;
-  /** Grant existing planner holders authority to wind down any portfolio. */
-  windDown?: boolean;
 };
 
 export const privateArgsShape: TypedPattern<PortfolioPrivateArgs> =
@@ -430,7 +431,6 @@ export const privateArgsShape: TypedPattern<PortfolioPrivateArgs> =
       postalService: M.remotable('PostalService'),
       postalServiceInstance: M.remotable('PostalServiceInstance'),
       observationAttestor: M.string(),
-      windDown: M.boolean(),
     },
     {},
   );
@@ -825,7 +825,7 @@ export const contract = async (
     deliverDelegation,
     verifyPortfolioObservations,
     timerService,
-    windDown: privateArgs.windDown,
+    windDown: contractFeatures.windDown === true,
     windDownConfig: {
       ...defaultFlowConfig,
       features: { ...defaultFlowConfig?.features, experimentalSwap: true },

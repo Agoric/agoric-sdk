@@ -15,11 +15,13 @@ Part of the [YMax system design](DESIGN-BETA.md). Normal owner and
 
 ## Authority and upgrade inputs
 
-Set `windDown: true` in the contract's private upgrade arguments. The default is
-false. This grants **every existing planner capability holder** the new
-`startWindDown` operation for every portfolio; it does not require the owner's
-consent or delegation. The public facet and delegated-agent clients do not expose
-this operation. Review planner capability custody before enabling it.
+Set `"features.windDown": true` in the contract's private upgrade arguments. The
+default is false. The flag is logged at startup and published as `windDown` in the
+contract's `features` vstorage record. This grants **every existing planner
+capability holder** the new `startWindDown` operation for every portfolio; it
+does not require the owner's consent or delegation. The public facet and
+delegated-agent clients do not expose this operation. Review planner capability
+custody before enabling it.
 
 Cosmos-owned portfolios can unwind positions and claim or swap rewards into their
 own accounts. Payouts require an EVM portfolio with an authenticated
@@ -28,7 +30,7 @@ conversion path to receive payouts through this operation. Automatic payouts to
 Cosmos owners are a separate extension.
 
 The contract controller carries privateArgs forward to subsequent upgrades unless
-overridden. To disable operator withdrawals, override `windDown: false`.
+overridden. To disable operator withdrawals, override `"features.windDown": false`.
 
 ## Submit a wind-down plan
 
