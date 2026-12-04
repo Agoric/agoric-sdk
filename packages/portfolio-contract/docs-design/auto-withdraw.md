@@ -1,0 +1,129 @@
+# Automatic portfolio withdrawals
+
+The planner can initiate withdrawals without waiting for an owner transaction.
+An opt-in contract upgrade enables this authority on the existing planner
+capability, independently of owner delegations and auto-features. Plans can claim
+rewards, swap them to USDC, withdraw principal, and transfer USDC to the authenticated
+EVM owner. Each submission uses the existing asynchronous withdrawal flow.
+Plans may transfer between portfolio accounts and pay the owner, but no step may
+deposit into an instrument. This restriction is checked before allocating a flow.
+
+Part of the [YMax system design](DESIGN-BETA.md). Normal owner and
+[delegated-agent operations](agent-delegation.md) keep their existing checks.
+
+## Authority and upgrade inputs
+
+Set `windDown: true` in the contract's private upgrade arguments. The default is
+false. This grants **every existing planner capability holder** the new
+`startWindDown` operation for every EVM portfolio; it does not require the owner's
+consent or delegation. The public facet and delegated-agent clients do not expose
+this operation. Review planner capability custody before enabling it.
+
+This operation requires an EVM portfolio with an authenticated `sourceAccountId`.
+Cosmos-owned portfolios must first use the existing owner-initiated EVM conversion
+path. Automatic payouts to Cosmos owners are a separate extension.
+
+The contract controller carries privateArgs forward to subsequent upgrades unless
+overridden. To disable operator withdrawals, override `windDown: false`.
+
+## Submit a withdrawal plan
+
+Call the privileged planner's method:
+
+```js
+await E(planner).startWindDown(
+  portfolioId,
+  { policyVersion, rebalanceCount },
+  { flow, order }, // a movement array is also accepted
+  observations,  // optional for ordinary exact-amount movements
+);
+```
+
+The result is a flow key, **not a settlement receipt**. Follow published flow and
+transaction statuses through completion. A new submission requires the previous
+latest flow to have finished and the current policy version and rebalance count.
+Older stuck flows retain the existing concurrency behavior and need operational
+inspection before another withdrawal.
+
+`observations` has the existing `PlanObservations` representation, including
+`holdings`, `aaveClaims`, `compoundClaims`, `merklClaims`, and `oneInchSwaps` where
+needed. Claims and swaps use the current evidence selectors by index. This path
+accepts operator-supplied evidence without an attestor signature, allocation
+mandate, or reward-budget check. Exact-amount transfers require no observations;
+maximum/share withdrawals still require the raw holdings used to bind them.
+
+Execution still uses configured distributors, pools, vaults, USDC, and routers.
+Claims pay the portfolio's own RemoteAccount, the concrete per-portfolio chain
+account from the system diagrams. Swaps retain protected-token, output-token,
+minimum-output, slippage, and expiry checks. Router approvals are bounded and reset.
+The contract reads chain time for swap binding and rechecks submission versions
+after that asynchronous read.
+
+EVM payouts go to the existing authenticated source address on its source chain.
+A submitted plan cannot choose another recipient. Seat places are rejected because
+this path has no user payout seat.
+
+The [December 3 CCTPv1 incident thread](https://agoricopco.slack.com/archives/C08U1L00F0B/p1796336918376879)
+reports zero EVM CCTPv1 burn limits. Use `detail.cctpVersion: 2n` for cross-chain
+EVM transfers and verify current route availability before submitting a plan.
+CCTPv2 here supports EVM-to-EVM transfers only; a route through Agoric still depends
+on CCTPv1. Same-chain EVM payouts do not require CCTP.
+
+```mermaid
+sequenceDiagram
+  %% Solid arrows are calls. Dashed arrows are replies or completion signals.
+  %% Later execution is asynchronous; the returned flow key does not imply success.
+  actor Operator
+  participant Planner as Privileged planner capability
+  participant Portfolio as portfolio
+  participant Timer as Chain timer
+  participant Storage as vstorage
+  participant Remote as RemoteAccount / EVM protocols
+  participant Owner as Authenticated EVM owner
+
+  Operator->>Planner: startWindDown(id, syncState, plan, observations)
+  Planner->>Portfolio: startWindDown(syncState, plan, observations)
+  Portfolio->>Portfolio: Check opt-in, syncState, no instrument destinations and owner
+  opt Plan contains a reward swap
+    Portfolio->>Timer: getCurrentTimestamp()
+    Timer-->>Portfolio: Chain timestamp
+    Portfolio->>Portfolio: Recheck syncState
+  end
+  Portfolio->>Portfolio: Bind execution evidence, reject seats and validate routes
+  Portfolio->>Portfolio: Check the latest flow has finished
+  Portfolio->>Portfolio: Reserve withdrawal flow with its resolved plan
+  Portfolio->>Storage: Publish flow and increment submission count
+  Portfolio-->>Planner: flow key
+  Planner-->>Operator: flow key
+  opt EVM reward claims, swaps or principal withdrawals
+    Portfolio->>Remote: Execute configured calls through GMP
+    Remote-->>Portfolio: Resolve asynchronous transaction observations
+  end
+  Portfolio->>Remote: Transfer USDC to authenticated source owner
+  Remote-->>Owner: USDC on source EVM chain
+  Portfolio->>Storage: Publish outcome and finish flow
+  Operator->>Storage: Read outcome before planning another submission
+```
+
+## Settlement, retries, and upgrade behavior
+
+A claim, swap, or liquidity-constrained withdrawal can fail after earlier steps
+have succeeded. Inspect actual holdings and transaction settlement before retrying;
+do not replay a whole plan on the assumption it was atomic. A zero-minimum maximum
+withdrawal does not guarantee funds for a later transfer: reconcile its proceeds
+first. Dust may require another exact transfer or may be left deliberately.
+
+This change adds no durable portfolio fields or new flow type. It uses the existing
+`withdraw` flow and existing execution bindings. Existing invocations retain their
+original arguments; new operator-initiated withdrawals enable swaps through their
+flow configuration. Replay and interrupted-flow behavior still need validation
+with the release's actual upgrade proposal and deployed contract version.
+
+Dry-run on ymax0 before production: exercise EVM payouts, claim and swap rewards,
+test a partial exit/retry, and verify both terminal flow status and recipient
+balances. Deployment-specific proposals and execution scripts are supplied separately.
+
+Before processing portfolios, disable planner auto-rebalancing so it cannot
+reinvest assets between partial withdrawals. This planner change and deployment
+are separate from the contract upgrade. Keep the resolver and observation services
+running until all transfers have settled.
