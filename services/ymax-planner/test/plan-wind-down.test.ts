@@ -231,20 +231,62 @@ test('withdraw takes from other chains only as needed, account first', async t =
   });
 });
 
-test('withdraw moves a route minimum and gives the excess back', async t => {
+const prodContext = (current: Balances) =>
+  context(current, {}, { network: { ...PROD_NETWORK, debug: false } });
+
+test('withdraw moves a route minimum and leaves the excess in the destination account', async t => {
   const plan = await planWindDownWithdraw({
-    ...context(
-      { Aave_Ethereum: 1000, '@Base': 100 },
-      { Aave_Ethereum: 1n },
-      { network: { ...PROD_NETWORK, debug: false } },
-    ),
+    ...prodContext({ Aave_Ethereum: 1000, '@Base': 100 }),
     amount: usdc(100.5),
     toChain: 'Base',
   });
   assertNoNewPositions(t, plan);
-  const net = netChanges(plan);
-  t.is(net['-Base'], usdc(100.5).value);
-  t.true(-net['@Base'] < usdc(100).value, 'excess is given back to @Base');
+  t.deepEqual(netChanges(plan), {
+    // The route minimum is 1 USDC; 0.5 of it isn't needed.
+    Aave_Ethereum: -usdc(1).value,
+    '@Base': -usdc(99.5).value,
+    '-Base': usdc(100.5).value,
+  });
+});
+
+test('withdraw combines chains when the last need is below a route minimum', async t => {
+  const plan = await planWindDownWithdraw({
+    ...prodContext({ '@Ethereum': 1.2, '@Arbitrum': 1 }),
+    amount: usdc(2),
+    toChain: 'Base',
+  });
+  assertNoNewPositions(t, plan);
+  t.deepEqual(netChanges(plan), {
+    '@Ethereum': -usdc(1.2).value,
+    '@Arbitrum': -usdc(1).value,
+    '@Base': usdc(0.2).value,
+    '-Base': usdc(2).value,
+  });
+});
+
+test('withdraw leaves no less than a route minimum on another chain', async t => {
+  const plan = await planWindDownWithdraw({
+    ...prodContext({ '@Ethereum': 0.3, Aave_Ethereum: 10.2 }),
+    amount: usdc(10),
+    toChain: 'Base',
+  });
+  assertNoNewPositions(t, plan);
+  t.deepEqual(netChanges(plan), {
+    '@Ethereum': -usdc(0.3).value,
+    Aave_Ethereum: -usdc(10.2).value,
+    '@Base': usdc(0.5).value,
+    '-Base': usdc(10).value,
+  });
+  // But a chain keeping at least the route minimum isn't swept.
+  const plan2 = await planWindDownWithdraw({
+    ...prodContext({ Aave_Ethereum: 11 }),
+    amount: usdc(10),
+    toChain: 'Base',
+  });
+  t.deepEqual(netChanges(plan2), {
+    Aave_Ethereum: -usdc(10).value,
+    '-Base': usdc(10).value,
+  });
 });
 
 test('withdraw withdraws what is available', async t => {

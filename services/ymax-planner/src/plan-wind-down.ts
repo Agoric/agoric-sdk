@@ -35,6 +35,7 @@ type WindDownContext = PlannerContext<
 const emptyPlan = (): FundsFlowPlan => ({ flow: [], order: undefined });
 
 const bigintMin = (a: bigint, b: bigint) => (a < b ? a : b);
+const bigintMax = (a: bigint, b: bigint) => (a > b ? a : b);
 
 /** Compare entries by value descending, then by key, for determinism. */
 const byValueDesc = (
@@ -186,8 +187,11 @@ export const planWindDownRebalance = async (
  * 1. the account on the destination chain;
  * 2. positions on the destination chain;
  * 3. other chains, one chain at a time (most available first), account first
- *    and then positions, but only in amounts that satisfy the minimum of some
- *    route to the destination.
+ *    and then positions. A chain with less available than the minimum of its
+ *    route to the destination is skipped. Otherwise at least that minimum is
+ *    moved, and if less than it would be left on the chain, everything
+ *    available is moved. What isn't needed stays in the destination chain's
+ *    account.
  *
  * No position grows. If less than the requested amount is available, withdraw
  * what is.
@@ -242,39 +246,36 @@ export const planWindDownWithdraw = async (
     return taken;
   };
 
+  /** Everything currently on a chain, including what can't be taken now. */
+  const chainCurrent = (chainName: SupportedChain) =>
+    currentValues(details).reduce(
+      (acc, [place, value]) =>
+        !place.startsWith('<') &&
+        !place.startsWith('+') &&
+        chainOf(place) === chainName
+          ? acc + value
+          : acc,
+      0n,
+    );
+
   let unsatisfied = amount.value;
   unsatisfied -= takeFrom(toChain, unsatisfied);
+  /** Taken from other chains beyond the need, left in the destination account. */
+  let excess = 0n;
   for (const chainName of otherChains) {
     if (unsatisfied === 0n) break;
     const routeMin = getRouteMin(network, chainName, toChain);
     if (routeMin === undefined) continue; // unreachable
     const available = chainTotal(chainName);
-    if (bigintMin(unsatisfied, available) >= routeMin) {
-      unsatisfied -= takeFrom(chainName, unsatisfied);
-      continue;
-    }
-    // Too little to move from this chain. If the chain has enough and only the
-    // remaining need is too small, move the route minimum and give the excess
-    // back to the destination chain's sources, positions first.
-    if (available < routeMin) continue;
-    const excess = routeMin - unsatisfied;
-    const destTakes = (sourcesByChain.get(toChain) ?? [])
-      .map(([place]) => place)
-      .filter(place => takes.has(place))
-      .reverse();
-    const destTaken = destTakes.reduce((acc, p) => acc + takes.get(p)![1], 0n);
-    if (destTaken < excess) continue;
-    let giveBack = excess;
-    for (const place of destTakes) {
-      const [current, take] = takes.get(place)!;
-      const back = bigintMin(giveBack, take);
-      if (back === take) takes.delete(place);
-      else takes.set(place, [current, take - back]);
-      giveBack -= back;
-      if (giveBack === 0n) break;
-    }
-    takeFrom(chainName, routeMin);
-    unsatisfied = 0n;
+    if (available < routeMin) continue; // too little to move
+    // Move at least the route minimum, and don't leave behind less than the
+    // route minimum, which could then never be withdrawn on its own.
+    let take = bigintMin(bigintMax(unsatisfied, routeMin), available);
+    if (chainCurrent(chainName) - take < routeMin) take = available;
+    takeFrom(chainName, take);
+    const paid = bigintMin(unsatisfied, take);
+    unsatisfied -= paid;
+    excess += take - paid;
   }
 
   const withdrawalValue = amount.value - unsatisfied;
@@ -295,6 +296,12 @@ export const planWindDownWithdraw = async (
   for (const [place, [current, take]] of takes) {
     if (take === 0n) continue;
     target[place] = AmountMath.make(brand, current - take);
+  }
+  if (excess > 0n) {
+    const hub = `@${toChain}` as AssetPlaceRef;
+    const hubValue =
+      target[hub]?.value ?? getOwn(details.currentBalances, hub)?.value ?? 0n;
+    target[hub] = AmountMath.make(brand, hubValue + excess);
   }
   const { feeBrand, gasEstimator } = details;
   const flowDetail = await planRebalanceFlow({
