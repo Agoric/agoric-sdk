@@ -1,19 +1,21 @@
 import { Fail, q } from '@endo/errors';
 import type { CaipChainId } from '@agoric/orchestration';
 import type { GasEstimator } from '@aglocal/portfolio-contract/tools/plan-solve.ts';
-import {
-  EvmWalletOperationType,
+import type {
+  AxelarChain,
   SupportedChain,
-  YieldProtocol,
 } from '@agoric/portfolio-api/src/constants.js';
-import type { AxelarChain } from '@agoric/portfolio-api/src/constants.js';
-import {
-  walletOperationGasLimitEstimates,
-  walletOperationFallbackGasLimit,
-} from './support.ts';
 
 const AGORIC_CHAIN = 'agoric';
-const BLD_TOKEN = 'ubld';
+
+/**
+ * Estimate returned for every GMP fee paid in BLD. Plan-solve's
+ * `makeGmpFeeAmount` pads estimates and floors them at its minimum GMP fee
+ * (5 BLD), so an estimate of zero makes every GMP step pay exactly that
+ * minimum, without asking Axelar. Note that this is below Axelar's own
+ * estimates on most chains.
+ */
+const FIXED_BLD_FEE_ESTIMATE = 0n;
 
 export const GAS_STATE_WINDOW_DURATIONS = Object.freeze([
   'PT15M',
@@ -92,7 +94,6 @@ export const makeGasEstimator = ({
     sourceChainName: AxelarChain | 'agoric',
     destinationChainName: AxelarChain | 'agoric',
     gasLimit: bigint,
-    gasToken?: string,
   ) => {
     const sourceChain = axelarChainIdMap[sourceChainName] || 'agoric';
     const destinationChain = axelarChainIdMap[destinationChainName] || 'agoric';
@@ -105,7 +106,6 @@ export const makeGasEstimator = ({
         sourceChain,
         destinationChain,
         gasLimit: `${gasLimit}`,
-        sourceTokenSymbol: gasToken,
         gasMultiplier: '1',
       }),
     });
@@ -119,36 +119,12 @@ export const makeGasEstimator = ({
     return BigInt(body.trim());
   };
 
-  const getWalletEstimate = async (
-    chainName: AxelarChain,
-    operationType?: EvmWalletOperationType,
-    protocol?: YieldProtocol,
-    gasLimit?: bigint,
-  ) => {
-    if (gasLimit === undefined) {
-      const estimates = operationType
-        ? walletOperationGasLimitEstimates[operationType]
-        : {};
-      // Absent a protocol-specific gas estimate, pick the first value for this
-      // operation type (e.g., DepositForBurn might have the same value for all
-      // protocols) or the generic fallback.
-      gasLimit =
-        (protocol && estimates[protocol]) ??
-        Object.values(estimates)[0] ??
-        walletOperationFallbackGasLimit;
-    }
-    return queryAxelarGasAPI(AGORIC_CHAIN, chainName, gasLimit, BLD_TOKEN);
-  };
+  // GMP fees paid in BLD are fixed rather than estimated.
+  const getWalletEstimate: GasEstimator['getWalletEstimate'] = async () =>
+    FIXED_BLD_FEE_ESTIMATE;
 
-  const getFactoryContractEstimate = async (chainName: AxelarChain) =>
-    queryAxelarGasAPI(
-      AGORIC_CHAIN,
-      chainName,
-      walletOperationGasLimitEstimates[EvmWalletOperationType.Create][
-        YieldProtocol.Aave
-      ]!,
-      BLD_TOKEN,
-    );
+  const getFactoryContractEstimate: GasEstimator['getFactoryContractEstimate'] =
+    async () => FIXED_BLD_FEE_ESTIMATE;
 
   const getReturnFeeEstimate = async (chainName: AxelarChain) =>
     queryAxelarGasAPI(chainName, AGORIC_CHAIN, 1n);
