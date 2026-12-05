@@ -175,7 +175,7 @@ const isNonemptyPositionEntry = (entry: [AssetPlaceRef, NatValue]): boolean => {
  * minimum over all hub-to-hub routes of the largest link `min` along the route,
  * or undefined if there is no route.
  */
-const getRouteMin = (
+export const getRouteMin = (
   network: NetworkSpec,
   fromChain: SupportedChain,
   toChain: SupportedChain,

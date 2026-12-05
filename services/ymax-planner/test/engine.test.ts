@@ -668,7 +668,7 @@ test('startEngine consumes live subscription while startup pending tx scan is bl
 // #region processPortfolioEvents
 test('processPortfolioEvents only resolves flows for new portfolio states', async t => {
   const kit = await fakePortfolioKit({
-    accounts: { noble: AmountMath.make(depositBrand, 0n) },
+    accounts: { noble: AmountMath.make(depositBrand, 2_000_000n) },
     otherBalances: { usdn: AmountMath.make(depositBrand, 0n) },
   });
   const { portfolioId, portfolioPath, initialPortfolioStatus, powers } = kit;
@@ -685,7 +685,7 @@ test('processPortfolioEvents only resolves flows for new portfolio states', asyn
     flowCount: 1,
     flowsRunning: {
       [`flow${flowId}`]: {
-        type: 'deposit',
+        type: 'withdraw',
         amount: AmountMath.make(depositBrand, 1_000_000n),
       },
     },
@@ -760,7 +760,7 @@ test('processPortfolioEvents only resolves flows for new portfolio states', asyn
 
 test('processPortfolioEvents runs flows in sequence', async t => {
   const kit = await fakePortfolioKit({
-    accounts: { noble: makeDeposit(0n) },
+    accounts: { noble: makeDeposit(10_000_000n) },
     otherBalances: { usdn: makeDeposit(0n) },
   });
   const { portfolioId, portfolioPath, initialPortfolioStatus, powers } = kit;
@@ -779,15 +779,15 @@ test('processPortfolioEvents runs flows in sequence', async t => {
     flowCount: 3,
     flowsRunning: {
       [`flow${flowId1}`]: {
-        type: 'deposit',
+        type: 'withdraw',
         amount: makeDeposit(1_000_000n),
       },
       [`flow${flowId2}`]: {
-        type: 'deposit',
+        type: 'withdraw',
         amount: makeDeposit(2_000_000n),
       },
       [`flow${flowId3}`]: {
-        type: 'deposit',
+        type: 'withdraw',
         amount: makeDeposit(3_000_000n),
       },
     },
@@ -928,8 +928,8 @@ test('processPortfolioEvents does not defer when a flow key exists only via flow
 });
 
 test('processPortfolioEvents starts auto rebalance when criteria fire', async t => {
-  const nobleBalance = makeDeposit(25_000_000n);
-  const usdnBalance = makeDeposit(0n);
+  const nobleBalance = makeDeposit(0n);
+  const usdnBalance = makeDeposit(25_000_000n);
   const kit = await fakePortfolioKit({
     accounts: { noble: nobleBalance },
     otherBalances: { usdn: usdnBalance },
@@ -940,7 +940,8 @@ test('processPortfolioEvents starts auto rebalance when criteria fire', async t 
   const portfolioStatus: StatusFor['portfolio'] = harden({
     ...initialPortfolioStatus,
     positionKeys: ['USDN'],
-    targetAllocation: { USDN: 1n },
+    // USDN is removed, and USDNVault must not be entered.
+    targetAllocation: { USDNVault: 1n },
     enabledAutoFeatures: { rebalance: true },
   });
   updateVstorage(portfolioPath, 'set', {
@@ -989,11 +990,11 @@ test('processPortfolioEvents starts auto rebalance when criteria fire', async t 
     },
     planOrSteps,
   ]);
-  t.true(
-    planOrSteps.some(
-      step => step.dest === 'USDN' && step.amount.value >= 25_000_000n,
-    ),
-    'auto rebalance deposits at least the minimum into instruments',
+  arrayIsLike(
+    t,
+    planOrSteps,
+    [{ src: 'USDN', dest: '@noble', amount: usdnBalance }],
+    'auto rebalance exits the removed instrument and enters none',
   );
   t.deepEqual(
     memory.portfolioRecordForKey?.get(`portfolio${portfolioId}`)?.status,
@@ -1003,8 +1004,8 @@ test('processPortfolioEvents starts auto rebalance when criteria fire', async t 
 });
 
 test('processPortfolioEvents scans remembered portfolios when there are no events', async t => {
-  const nobleBalance = makeDeposit(25_000_000n);
-  const usdnBalance = makeDeposit(0n);
+  const nobleBalance = makeDeposit(0n);
+  const usdnBalance = makeDeposit(25_000_000n);
   const kit = await fakePortfolioKit({
     accounts: { noble: nobleBalance },
     otherBalances: { usdn: usdnBalance },
@@ -1015,7 +1016,7 @@ test('processPortfolioEvents scans remembered portfolios when there are no event
   const portfolioStatus: StatusFor['portfolio'] = harden({
     ...initialPortfolioStatus,
     positionKeys: ['USDN'],
-    targetAllocation: { USDN: 1n },
+    targetAllocation: { USDNVault: 1n },
     enabledAutoFeatures: { rebalance: true },
   });
   const memory = makePortfoliosMemory();
@@ -1078,8 +1079,8 @@ test('processPortfolioEvents rebalances against latest balances', async t => {
 
 test('processPortfolioEvents continues auto scan after portfolio error', async t => {
   const kit = await fakePortfolioKit({
-    accounts: { noble: makeDeposit(25_000_000n) },
-    otherBalances: { usdn: makeDeposit(0n) },
+    accounts: { noble: makeDeposit(0n) },
+    otherBalances: { usdn: makeDeposit(25_000_000n) },
   });
   const { blockHeight, portfolioId, initialPortfolioStatus, powers } = kit;
   const { consoleWrites, getBridgeSends } = kit.testPowers;
@@ -1097,7 +1098,7 @@ test('processPortfolioEvents continues auto scan after portfolio error', async t
   });
   const goodPortfolioStatus: StatusFor['portfolio'] = harden({
     ...commonStatus,
-    targetAllocation: { USDN: 1n },
+    targetAllocation: { USDNVault: 1n },
   });
   const memory = makePortfoliosMemory();
   memory.portfolioRecordForKey.set(badPortfolioKey, {
@@ -1113,7 +1114,8 @@ test('processPortfolioEvents continues auto scan after portfolio error', async t
     memory.balanceCache.set(portfolioKey, {
       isoTimestamp: EPOCH_TIMESTAMP,
       uusdcBalances: {
-        '@noble': makeDeposit(25_000_000n),
+        '@noble': makeDeposit(0n),
+        USDN: makeDeposit(25_000_000n),
       },
       tokenBalances: [],
     });
@@ -1167,7 +1169,7 @@ test('startFlow logs include traceId prefix', async t => {
   });
 
   const portfolioKey = `portfolio${portfolioId}`;
-  // Depositing dust should fail.
+  // Deposits are rejected during the wind-down.
   const portfolioStatus = harden({
     ...initialPortfolioStatus,
     ...fakeFlow(4, 'deposit', 2n),
@@ -1203,7 +1205,7 @@ test('startFlow logs include traceId prefix', async t => {
       /\[portfolio[0-9]+[.]flow[0-9]+\]/.test(args[0] as string),
   );
   arrayIsLike(t, tracedLogs, [
-    { args: { 0: `[${portfolioKey}.flow4]`, 1: 'resolvePlan', length: 6 } },
+    { args: { 0: `[${portfolioKey}.flow4]`, 1: 'rejectPlan', length: 6 } },
     { args: { 0: `[${portfolioKey2}.flow2]`, 1: 'resolvePlan', length: 6 } },
   ]);
 });
@@ -1358,15 +1360,23 @@ test('delegated plans use the flow proposed target', testSettlement, {
 
 test('invalid targetAllocation is rejected', testSettlement, {
   portfolioStatusOverrides: { targetAllocation: { USDN: 0n } },
+  flow: { type: 'rebalance' },
+  expectedReason: 'Total target allocation weights must be positive.',
+});
+
+test('deposits are rejected during the wind-down', testSettlement, {
+  portfolioStatusOverrides: { targetAllocation: { USDN: 1n } },
   flow: {
     type: 'deposit',
     amount: AmountMath.make(depositBrand, 1_000_000n),
   },
-  expectedReason: 'Total target allocation weights must be positive.',
+  expectedReason: 'Ymax is winding down and no longer accepts deposits.',
 });
 
-// Try to withdraw $1 when all links have minimum throughput $10.
-test('unsolvable flow is rejected', testSettlement, {
+// Try to withdraw $1 to Agoric when all links have minimum throughput $10.
+// Wind-down withdrawals skip chains that can't meet a route minimum, so this
+// is rejected before reaching the solver.
+test('withdrawal below every route minimum is rejected', testSettlement, {
   portfolioAccounts: {
     Ethereum: AmountMath.make(depositBrand, 2_000_000n),
   },
@@ -1382,7 +1392,7 @@ test('unsolvable flow is rejected', testSettlement, {
     type: 'withdraw',
     amount: AmountMath.make(depositBrand, 1_000_000n),
   },
-  expectedReason: /^No feasible solution\b|\b(deadlock)\b/,
+  expectedReason: 'No funds are currently available to withdraw.',
 });
 
 // Try to withdraw $2 from a total of $1.

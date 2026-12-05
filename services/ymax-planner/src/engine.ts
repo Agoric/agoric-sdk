@@ -97,12 +97,12 @@ import {
 } from './pending-tx-manager.ts';
 import rateLimitedSource from './rate-limited-source.ts';
 import type { BalanceQueryPowers } from './plan-deposit.ts';
+import { getNonDustBalances } from './plan-deposit.ts';
 import {
-  getNonDustBalances,
-  planDepositToAllocations,
-  planRebalanceToAllocations,
-  planWithdrawFromAllocations,
-} from './plan-deposit.ts';
+  planWindDownDeposit,
+  planWindDownRebalance,
+  planWindDownWithdraw,
+} from './plan-wind-down.ts';
 import {
   deleteDerivedOutcome,
   getIgnoredTx,
@@ -538,15 +538,17 @@ export const processPortfolioEvents = async (
     try {
       let plan: FundsFlowPlan;
       const { type } = flowDetail;
+      // During the wind-down (AGO-1825), plans never enter positions: deposits
+      // are rejected, and only withdrawals move funds between chains.
       switch (type) {
         case 'deposit':
-          plan = await planDepositToAllocations({
+          plan = await planWindDownDeposit({
             ...plannerContext,
             fromChain: flowDetail.fromChain,
           });
           break;
         case 'rebalance':
-          plan = await planRebalanceToAllocations(plannerContext);
+          plan = await planWindDownRebalance(plannerContext);
           break;
         case 'withdraw': {
           const currentTotal = Object.values<NatAmount>(currentBalances).reduce(
@@ -554,7 +556,7 @@ export const processPortfolioEvents = async (
             0n,
           );
           const { amount } = flowDetail;
-          plan = await planWithdrawFromAllocations({
+          plan = await planWindDownWithdraw({
             ...plannerContext,
             // Clamp withdrawals to the total current balance.
             amount:
@@ -625,7 +627,7 @@ export const processPortfolioEvents = async (
     network,
     merklClient,
     oneInchClient,
-    planRebalanceToAllocations,
+    planRebalanceToAllocations: planWindDownRebalance,
     portfoliosPathPrefix,
     postYdsTransaction,
     usdcTokensByChain,
