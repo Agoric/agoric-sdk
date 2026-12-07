@@ -88,6 +88,18 @@ import {
  */
 const GAS_UNITS_PER_WITHDRAW_STEP = 600_000n;
 
+/**
+ * OP-stack chains also charge an L1 data fee, quoted by their GasPriceOracle
+ * predeploy for a transaction of a given size. The size is a generous
+ * estimate for an Axelar `execute` carrying a wallet call.
+ * @see https://docs.optimism.io/stack/transactions/fees#l1-data-fee
+ */
+const OP_STACK_CHAINS: readonly EvmChain[] = ['Optimism', 'Base'];
+const OP_GAS_PRICE_ORACLE = '0x420000000000000000000000000000000000000F';
+const L1_FEE_TX_BYTES = 2_000n;
+/** `getL1FeeUpperBound(uint256)` */
+const GET_L1_FEE_UPPER_BOUND = '0xf1c7a58b';
+
 const EXIT = { ok: 0, error: 1, waiting: 2, done: 3, refused: 4 } as const;
 
 const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
@@ -270,10 +282,16 @@ const getChainConditions = async (): Promise<
       const usdPerDenom = gasStates.find(s => s.chainName === chain)?.current
         .usdPerGasDenom;
       if (!usdPerDenom) return undefined;
-      // wei * units * (USD / 1e18 wei) * 1e6 uusd/USD
+      let stepWei = currentWei * GAS_UNITS_PER_WITHDRAW_STEP;
+      if (OP_STACK_CHAINS.includes(chain)) {
+        const data = `${GET_L1_FEE_UPPER_BOUND}${L1_FEE_TX_BYTES.toString(16).padStart(64, '0')}`;
+        stepWei += BigInt(
+          await provider.call({ to: OP_GAS_PRICE_ORACLE, data }),
+        );
+      }
+      // wei * (USD / 1e18 wei) * 1e6 uusd/USD
       const uusdPerDenom = BigInt(Math.round(usdPerDenom * 1e6));
-      const stepGasUusd =
-        (currentWei * GAS_UNITS_PER_WITHDRAW_STEP * uusdPerDenom) / 10n ** 18n;
+      const stepGasUusd = (stepWei * uusdPerDenom) / 10n ** 18n;
       return [
         chain,
         { gas: checkGas(chain, currentWei), stepGasUusd },

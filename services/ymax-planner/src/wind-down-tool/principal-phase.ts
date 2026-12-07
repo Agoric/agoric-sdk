@@ -15,7 +15,10 @@
  */
 import type { TypedHoldingDetail } from '@agoric/portfolio-api';
 import { PoolPlaces } from '@agoric/portfolio-api/src/places.js';
-import { isERC4626MorphoInstrumentId } from '@agoric/portfolio-api';
+import {
+  ACCOUNT_DUST_EPSILON,
+  isERC4626MorphoInstrumentId,
+} from '@agoric/portfolio-api';
 
 import type { GasCheck } from './gas-gate.ts';
 
@@ -25,7 +28,10 @@ type Uusd = bigint;
 export const BLD_PER_STEP_UBLD = 5_000_000n;
 
 export type WindDownThresholds = {
-  /** Never act on less than this. */
+  /**
+   * Never act on less than this, whatever the gas. Defaults to the dust
+   * epsilon below which the planner and UI ignore balances.
+   */
   minUusd: Uusd;
   /** Never act on less than this multiple of the step's estimated gas cost. */
   gasMultiple: bigint;
@@ -40,7 +46,7 @@ export type WindDownThresholds = {
 };
 
 export const DEFAULT_THRESHOLDS: WindDownThresholds = harden({
-  minUusd: 1_000_000n,
+  minUusd: ACCOUNT_DUST_EPSILON,
   gasMultiple: 10n,
   liquidityBps: 9_000n,
   tvlBps: 2_500n,
@@ -123,6 +129,10 @@ const bigintMax = (...xs: bigint[]) => xs.reduce((a, b) => (b > a ? b : a));
 export const formatUsd = (uusd: bigint) => {
   const sign = uusd < 0n ? '-' : '';
   const abs = uusd < 0n ? -uusd : uusd;
+  if (abs < 1_000_000n) {
+    // Below $1, show hundredths of a cent: dust limits can be that small.
+    return `${sign}$0.${`${abs / 100n}`.padStart(4, '0')}`;
+  }
   const cents = abs / 10_000n;
   const dollars = `${cents / 100n}`.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   return `${sign}$${dollars}.${`${cents % 100n}`.padStart(2, '0')}`;
@@ -179,7 +189,7 @@ export const decidePrincipalPosition = ({
     return {
       ...base,
       action: 'dust',
-      reason: `below ${formatUsd(minUusd)} (max of minimum and ${thresholds.gasMultiple}x gas)`,
+      reason: `below ${formatUsd(minUusd)} (${thresholds.gasMultiple}x step gas, or the dust epsilon)`,
     };
   }
   if (!conditions.gas.ok) {

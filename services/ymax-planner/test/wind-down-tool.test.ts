@@ -6,6 +6,7 @@ import {
   BLD_PER_STEP_UBLD,
   DEFAULT_THRESHOLDS,
   decidePrincipalPosition,
+  formatUsd,
   planPrincipalPhase,
   type ChainConditions,
 } from '../src/wind-down-tool/principal-phase.ts';
@@ -43,6 +44,12 @@ const decide = (
     thresholds: DEFAULT_THRESHOLDS,
   });
 
+test('formatUsd', t => {
+  t.is(formatUsd(1_234_567_891n), '$1,234.56');
+  t.is(formatUsd(1_300n), '$0.0013');
+  t.is(formatUsd(100n), '$0.0001');
+});
+
 test('gas gate: 150% of the median passes, above it fails', t => {
   t.true(checkGas('Ethereum', 198_900_000n).ok);
   t.false(checkGas('Ethereum', 198_900_001n).ok);
@@ -55,10 +62,15 @@ test('small positions exit fully with withdraw max', t => {
   t.like(decide(500), { action: 'exit', takeUusd: usd(500) });
 });
 
-test('dust: below $1, or below 10x the gas of a step', t => {
-  t.like(decide(0.99), { action: 'dust' });
+test('dust: below 10x the gas of a step, or the dust epsilon', t => {
+  // $0.05 of gas per step: $0.50 minimum
+  t.like(decide(0.49), { action: 'dust' });
+  t.like(decide(0.5), { action: 'exit' });
   t.like(decide(4.99, undefined, okChain(0.5)), { action: 'dust' });
   t.like(decide(5, undefined, okChain(0.5)), { action: 'exit' });
+  // No measurable gas: only ACCOUNT_DUST_EPSILON (100 uusdc) applies.
+  t.like(decide(0.0001, undefined, okChain(0)), { action: 'exit' });
+  t.like(decide(0.00009, undefined, okChain(0)), { action: 'dust' });
   t.like(decide(0), { action: 'empty' });
 });
 
@@ -67,7 +79,7 @@ test('dust is reported as dust even when gas is high', t => {
     gas: checkGas('Arbitrum', 40_000_000n),
     stepGasUusd: usd(0.05),
   };
-  t.like(decide(0.5, undefined, highGas), { action: 'dust' });
+  t.like(decide(0.4, undefined, highGas), { action: 'dust' });
   t.like(decide(500, undefined, highGas), {
     action: 'deferred',
     reason: 'gas above 150% of 30-day median',
@@ -105,8 +117,8 @@ test('chunking: capped by liquidity, TVL and the per-step maximum', t => {
 });
 
 test('chunking never leaves a remainder too small to withdraw', t => {
-  // cap $90k on $90,000.50: taking the cap would leave $0.50
-  t.like(decide(90_000.5, { liquidity: 100_000, tvl: 1e9 }), {
+  // cap $90k on $90,000.30: taking the cap would leave $0.30 < $0.50
+  t.like(decide(90_000.3, { liquidity: 100_000, tvl: 1e9 }), {
     action: 'chunk',
     takeUusd: usd(89_999),
   });
@@ -268,7 +280,7 @@ test('compareWithConfirmed tolerates interest but not other changes', t => {
     /flow is running/,
   );
   t.regex(
-    compareWithConfirmed(confirmed, withBalance(0.5))[0],
+    compareWithConfirmed(confirmed, withBalance(0.04))[0],
     /steps changed/,
   );
 });
