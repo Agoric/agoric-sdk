@@ -1,0 +1,272 @@
+/** @file tests for the wind-down submission tool (AGO-1813) */
+import test from 'ava';
+
+import { checkGas, medianBigint } from '../src/wind-down-tool/gas-gate.ts';
+import {
+  BLD_PER_STEP_UBLD,
+  DEFAULT_THRESHOLDS,
+  decidePrincipalPosition,
+  planPrincipalPhase,
+  type ChainConditions,
+} from '../src/wind-down-tool/principal-phase.ts';
+import {
+  compareWithConfirmed,
+  digestOf,
+  parseWithBigints,
+  stringifyCanonical,
+  type Submission,
+} from '../src/wind-down-tool/submission.ts';
+
+const usd = (x: number) => BigInt(Math.round(x * 1e6));
+const USDC_ARB = '0xaf88d065e77c8cC2239327C5EDb3A432268e5831';
+
+const okChain = (stepGasUsd = 0.05): ChainConditions => ({
+  gas: checkGas('Arbitrum', 20_000_000n),
+  stepGasUusd: usd(stepGasUsd),
+});
+
+const decide = (
+  balance: number | undefined,
+  market: { liquidity?: number; tvl?: number } = { liquidity: 1e9, tvl: 1e10 },
+  conditions: ChainConditions | undefined = okChain(),
+) =>
+  decidePrincipalPosition({
+    place: 'Aave_Arbitrum',
+    chain: 'Arbitrum',
+    balanceUusd: balance === undefined ? undefined : usd(balance),
+    market: {
+      liquidityUusd:
+        market.liquidity === undefined ? undefined : usd(market.liquidity),
+      tvlUusd: market.tvl === undefined ? undefined : usd(market.tvl),
+    },
+    conditions,
+    thresholds: DEFAULT_THRESHOLDS,
+  });
+
+test('gas gate: at the limit passes, above it fails', t => {
+  t.true(checkGas('Ethereum', 252_000_000n).ok);
+  t.false(checkGas('Ethereum', 252_000_001n).ok);
+  t.is(medianBigint([5n, 1n, 9n, 7n]), 5n);
+});
+
+test('small positions exit fully with withdraw max', t => {
+  t.like(decide(500), { action: 'exit', takeUusd: usd(500) });
+});
+
+test('dust: below $1, or below 10x the gas of a step', t => {
+  t.like(decide(0.99), { action: 'dust' });
+  t.like(decide(4.99, undefined, okChain(0.5)), { action: 'dust' });
+  t.like(decide(5, undefined, okChain(0.5)), { action: 'exit' });
+  t.like(decide(0), { action: 'empty' });
+});
+
+test('dust is reported as dust even when gas is high', t => {
+  const highGas = {
+    gas: checkGas('Arbitrum', 30_000_000n),
+    stepGasUusd: usd(0.05),
+  };
+  t.like(decide(0.5, undefined, highGas), { action: 'dust' });
+  t.like(decide(500, undefined, highGas), {
+    action: 'deferred',
+    reason: 'gas above 30-day p75',
+  });
+});
+
+test('missing data defers', t => {
+  t.like(decide(undefined), {
+    action: 'deferred',
+    reason: 'balance not observed',
+  });
+  t.like(decide(500, {}), { action: 'deferred', reason: 'no liquidity data' });
+  t.like(decide(500, undefined, null as any), { action: 'deferred' });
+});
+
+test('chunking: capped by liquidity, TVL and the per-step maximum', t => {
+  // 90% of $100k liquidity
+  t.like(decide(200_000, { liquidity: 100_000, tvl: 1e9 }), {
+    action: 'chunk',
+    takeUusd: usd(90_000),
+  });
+  // 25% of $200k TVL
+  t.like(decide(200_000, { liquidity: 1e9, tvl: 200_000 }), {
+    action: 'chunk',
+    takeUusd: usd(50_000),
+  });
+  // $1M per step
+  t.like(decide(3_500_000, { liquidity: 1e9, tvl: 1e10 }), {
+    action: 'chunk',
+    takeUusd: usd(1_000_000),
+    reason: 'cap $1,000,000.00; about 4 rounds',
+  });
+  // no TVL: liquidity only
+  t.like(decide(200_000, { liquidity: 100_000 }), { takeUusd: usd(90_000) });
+});
+
+test('chunking never leaves a remainder too small to withdraw', t => {
+  // cap $90k on $90,000.50: taking the cap would leave $0.50
+  t.like(decide(90_000.5, { liquidity: 100_000, tvl: 1e9 }), {
+    action: 'chunk',
+    takeUusd: usd(89_999),
+  });
+});
+
+test('liquidity too low to take even the minimum defers', t => {
+  t.like(decide(500, { liquidity: 0.5, tvl: 1e9 }), {
+    action: 'deferred',
+  });
+});
+
+const status = {
+  positionKeys: [
+    'Aave_Arbitrum',
+    'Compound_Arbitrum',
+    'ERC4626_morphoClearstarUsdcCore_Ethereum',
+    'Beefy_re7_Avalanche',
+  ],
+  policyVersion: 4,
+  rebalanceCount: 7,
+  sourceAccountId: 'eip155:42161:0x1111111111111111111111111111111111111111',
+  flowsRunning: {},
+};
+
+test('planPrincipalPhase: one rebalance flow of exits and chunks', t => {
+  const plan = planPrincipalPhase({
+    portfolioKey: 'portfolio12',
+    status,
+    balances: {
+      Aave_Arbitrum: usd(1_234.5),
+      Compound_Arbitrum: usd(2_000_000),
+      ERC4626_morphoClearstarUsdcCore_Ethereum: usd(10),
+      Beefy_re7_Avalanche: usd(3),
+    },
+    markets: {
+      Aave_Arbitrum: { liquidityUusd: usd(1e7), tvlUusd: usd(1e8) },
+      Compound_Arbitrum: { liquidityUusd: usd(1e6), tvlUusd: usd(1e8) },
+    },
+    chains: { Arbitrum: okChain() },
+    usdcTokenIds: { Arbitrum: USDC_ARB },
+  });
+  t.is(plan.portfolioId, 12);
+  t.is(plan.type, 'rebalance');
+  t.deepEqual(plan.syncState, { policyVersion: 4, rebalanceCount: 7 });
+  t.true(plan.ready);
+  t.deepEqual(plan.steps, [
+    {
+      src: 'Aave_Arbitrum',
+      dest: '@Arbitrum',
+      amount: 0n,
+      fee: BLD_PER_STEP_UBLD,
+      withdraw: { max: true },
+    },
+    {
+      src: 'Compound_Arbitrum',
+      dest: '@Arbitrum',
+      amount: usd(900_000),
+      fee: BLD_PER_STEP_UBLD,
+    },
+  ]);
+  t.deepEqual(plan.holdings, [
+    {
+      place: 'Aave_Arbitrum',
+      kind: 'principal',
+      tokenId: USDC_ARB.toLowerCase(),
+      amount: usd(1_234.5),
+      valueUusd: usd(1_234.5),
+    },
+  ]);
+  t.is(plan.moveUusd, usd(901_234.5));
+  t.deepEqual(
+    plan.decisions.map(d => [d.place, d.action]),
+    [
+      ['Aave_Arbitrum', 'exit'],
+      ['Beefy_re7_Avalanche', 'report-only'],
+      ['Compound_Arbitrum', 'chunk'],
+      ['ERC4626_morphoClearstarUsdcCore_Ethereum', 'later-phase'],
+    ],
+  );
+  t.true(
+    plan.flags.some(f => f.startsWith('partial exit of Compound_Arbitrum')),
+  );
+  t.true(plan.flags.some(f => f.startsWith('large flow')));
+  t.true(plan.flags.some(f => f.startsWith('Beefy_re7_Avalanche not handled')));
+});
+
+test('planPrincipalPhase: busy and cosmos-owned portfolios are flagged', t => {
+  const plan = planPrincipalPhase({
+    portfolioKey: 'portfolio3',
+    status: {
+      ...status,
+      sourceAccountId: undefined,
+      flowsRunning: { flow2: {} },
+    },
+    balances: { Aave_Arbitrum: usd(50) },
+    markets: { Aave_Arbitrum: { liquidityUusd: usd(1e7) } },
+    chains: { Arbitrum: okChain() },
+    usdcTokenIds: { Arbitrum: USDC_ARB },
+  });
+  t.false(plan.ready);
+  t.true(plan.flags.includes('flows running: flow2'));
+  t.true(plan.flags.includes('cosmos-owned portfolio (no EVM owner)'));
+});
+
+const basePlan = () =>
+  planPrincipalPhase({
+    portfolioKey: 'portfolio12',
+    status,
+    balances: { Aave_Arbitrum: usd(1_000) },
+    markets: { Aave_Arbitrum: { liquidityUusd: usd(1e7) } },
+    chains: { Arbitrum: okChain() },
+    usdcTokenIds: { Arbitrum: USDC_ARB },
+  });
+
+test('submission digest is stable across a JSON round trip', t => {
+  const submission: Submission = {
+    version: 1,
+    contract: 'ymax0',
+    phase: 'principal',
+    createdAt: '2026-12-07T00:00:00.000Z',
+    plan: basePlan(),
+    gas: { Arbitrum: { currentWei: 1n, limitWei: 2n } },
+  };
+  const text = stringifyCanonical(submission, 2);
+  const parsed = parseWithBigints<Submission>(text);
+  t.is(parsed.plan.moveUusd, usd(1_000));
+  t.is(digestOf(parsed), digestOf(submission));
+  t.not(
+    digestOf({ ...submission, createdAt: '2026-12-07T00:00:01.000Z' }),
+    digestOf(submission),
+  );
+});
+
+test('compareWithConfirmed tolerates interest but not other changes', t => {
+  const confirmed = basePlan();
+  const withBalance = (b: number, extra: Partial<typeof status> = {}) =>
+    planPrincipalPhase({
+      portfolioKey: 'portfolio12',
+      status: { ...status, ...extra },
+      balances: { Aave_Arbitrum: usd(b) },
+      markets: { Aave_Arbitrum: { liquidityUusd: usd(1e7) } },
+      chains: { Arbitrum: okChain() },
+      usdcTokenIds: { Arbitrum: USDC_ARB },
+    });
+  t.deepEqual(compareWithConfirmed(confirmed, withBalance(1_000.5)), []);
+  t.is(compareWithConfirmed(confirmed, withBalance(1_020)).length, 1);
+  t.regex(
+    compareWithConfirmed(
+      confirmed,
+      withBalance(1_000, { rebalanceCount: 8 }),
+    )[0],
+    /syncState changed/,
+  );
+  t.regex(
+    compareWithConfirmed(
+      confirmed,
+      withBalance(1_000, { flowsRunning: { flow9: {} } }),
+    )[0],
+    /flow is running/,
+  );
+  t.regex(
+    compareWithConfirmed(confirmed, withBalance(0.5))[0],
+    /steps changed/,
+  );
+});

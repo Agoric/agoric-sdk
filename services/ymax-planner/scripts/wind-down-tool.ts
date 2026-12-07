@@ -1,0 +1,652 @@
+#!/usr/bin/env -S node --import ts-blank-space/register
+/* global process */
+/**
+ * @file Generate and submit ymax wind-down flows, one at a time (AGO-1813).
+ *
+ * Commands (see `usage` below):
+ *
+ * - `report`: plan the phase for every portfolio, read-only, and write it out.
+ * - `next`: if no wind-down flow is running, plan the next portfolio from live
+ *   data and write a submission file, with its digest and flags.
+ * - `submit <file> --confirm <digest>`: plan the portfolio again, check that
+ *   nothing material changed, and send it as the planner.
+ * - `status`: show the flow in flight, if any.
+ * - `ack-failure`: clear a failed flow from the lock, after looking into it.
+ *
+ * Exit codes, for agents: 0 ok, 2 waiting for a running flow, 3 nothing left
+ * to do, 4 refused or needs attention, 1 error.
+ *
+ * Environment (also read from `$DOTENV`, default `.env.wind-down`):
+ * CONTRACT_INSTANCE (ymax0 | ymax1), ALCHEMY_API_KEY, MNEMONIC (submit only),
+ * AGORIC_NET (default main), YDS_URL (default per instance), STATE_DIR.
+ */
+import '@endo/init/pre-remoting.js';
+import '../src/shims.cjs';
+import '../src/lockdown.js';
+
+import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+
+import { SigningStargateClient } from '@cosmjs/stargate';
+import { JsonRpcProvider } from 'ethers';
+
+import {
+  fetchEnvNetworkConfig,
+  makeSigningSmartWalletKit,
+  makeSmartWalletKit,
+  reflectWalletStore,
+} from '@agoric/client-utils';
+import { AmountMath } from '@agoric/ertp';
+import type { Brand } from '@agoric/ertp';
+import type { CaipChainId } from '@agoric/orchestration';
+import { parseAccountId } from '@agoric/orchestration/src/utils/address.js';
+import {
+  CaipChainIds,
+  UsdcTokenIds,
+} from '@agoric/portfolio-api/src/constants.js';
+import { axelarConfig } from '@aglocal/portfolio-deploy/src/axelar-configs.js';
+import type { PortfolioPlanner } from '@aglocal/portfolio-contract/src/planner.exo.ts';
+
+import { getErc20Balances, getPoolTokenAddresses } from '../src/evm-utils.ts';
+import type { EvmChain } from '../src/pending-tx-manager.ts';
+import { getEvmRpcMap } from '../src/support.ts';
+import { makeNowISO } from '../src/utils.ts';
+import {
+  BASE_FEE_P75_WEI,
+  CURRENT_BASE_FEE_BLOCKS,
+  checkGas,
+  formatGwei,
+  medianBigint,
+} from '../src/wind-down-tool/gas-gate.ts';
+import {
+  classifyPosition,
+  formatUsd,
+  planPrincipalPhase,
+  type ChainConditions,
+  type InstrumentMarket,
+  type PortfolioPhasePlan,
+  type PortfolioStatusView,
+} from '../src/wind-down-tool/principal-phase.ts';
+import {
+  compareWithConfirmed,
+  digestOf,
+  parseWithBigints,
+  stringifyCanonical,
+  SUBMISSION_MAX_AGE_MS,
+  SUBMISSION_VERSION,
+  type Submission,
+} from '../src/wind-down-tool/submission.ts';
+
+/**
+ * Gas units for one withdrawal step on the EVM side, including the Axelar
+ * approval, for the dust threshold only. A generous estimate: it only makes
+ * the tool skip more.
+ */
+const GAS_UNITS_PER_WITHDRAW_STEP = 600_000n;
+
+const EXIT = { ok: 0, error: 1, waiting: 2, done: 3, refused: 4 } as const;
+
+const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
+
+  report [--json]                      plan every portfolio (read-only)
+  next                                 write the next submission file
+  submit <file> --confirm <digest> [--dry-run]
+  status                               show the flow in flight
+  ack-failure                          clear a failed flow from the lock
+
+Phase: only "principal" (Aave and Compound exits) so far.`;
+
+// ----- environment (ambient authority stays in this entrypoint) -----
+
+const dotEnvFile = process.env.DOTENV || '.env.wind-down';
+const dotEnvAdditions = {} as Record<string, string>;
+if (existsSync(dotEnvFile)) {
+  const dotenv = await import('dotenv');
+  dotenv.config({ path: dotEnvFile, processEnv: dotEnvAdditions, quiet: true });
+}
+const env = harden({ ...dotEnvAdditions, ...process.env }) as Record<
+  string,
+  string | undefined
+>;
+
+const contract = env.CONTRACT_INSTANCE;
+if (contract !== 'ymax0' && contract !== 'ymax1') {
+  console.error('CONTRACT_INSTANCE must be ymax0 or ymax1');
+  process.exit(EXIT.error);
+}
+const agoricNet = env.AGORIC_NET || 'main';
+const ydsUrl = (
+  env.YDS_URL ||
+  (contract === 'ymax0' ? 'https://main0.ymax.app' : 'https://ymax.app')
+).replace(/\/*$/, '');
+const stateDir = env.STATE_DIR || join('wind-down-state', contract);
+const statePath = join(stateDir, 'state.json');
+
+type FlowRef = {
+  portfolioKey: `portfolio${number}`;
+  flowKey: `flow${number}`;
+  phase: string;
+  digest: string;
+  txHash: string;
+  submittedAt: string;
+};
+type ToolState = {
+  inFlight?: FlowRef;
+  history: (FlowRef & { outcome: string })[];
+};
+
+const readState = (): ToolState =>
+  existsSync(statePath)
+    ? parseWithBigints<ToolState>(readFileSync(statePath, 'utf8'))
+    : { history: [] };
+const writeState = (state: ToolState) => {
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(statePath, `${stringifyCanonical(state, 2)}\n`);
+};
+
+// ----- chain and API access -----
+
+const delay = (ms: number) =>
+  new Promise<void>(resolve => setTimeout(resolve, ms));
+const networkConfig = await fetchEnvNetworkConfig({
+  env: { AGORIC_NET: agoricNet },
+  fetch,
+});
+const walletUtils = await makeSmartWalletKit({ fetch, delay }, networkConfig);
+const portfoliosPath = `${contract}.portfolios`;
+
+const readPortfolioStatus = (key: string) =>
+  walletUtils.readPublished(`${portfoliosPath}.${key}` as any) as Promise<
+    PortfolioStatusView & {
+      accountIdByChain: Record<string, string>;
+      flowCount: number;
+    }
+  >;
+
+const listPortfolioKeys = async (): Promise<`portfolio${number}`[]> => {
+  const keys: string[] = await walletUtils.vstorage.keys(
+    `published.${portfoliosPath}`,
+  );
+  return keys
+    .filter(k => /^portfolio\d+$/.test(k))
+    .sort((a, b) => Number(a.slice(9)) - Number(b.slice(9))) as any;
+};
+
+const alchemyApiKey = env.ALCHEMY_API_KEY;
+if (!alchemyApiKey) {
+  console.error('ALCHEMY_API_KEY is required');
+  process.exit(EXIT.error);
+}
+const chainIds = CaipChainIds.mainnet as Record<string, CaipChainId>;
+const rpcUrls = getEvmRpcMap('mainnet', alchemyApiKey, 'https');
+const providers = Object.fromEntries(
+  Object.entries(rpcUrls).map(([caip, url]) => [
+    caip,
+    new JsonRpcProvider(url, undefined, { staticNetwork: true }),
+  ]),
+) as Record<CaipChainId, JsonRpcProvider>;
+const evmChains = Object.keys(BASE_FEE_P75_WEI) as EvmChain[];
+const evmTokenAddresses = getPoolTokenAddresses(axelarConfig);
+const usdcTokenIds = UsdcTokenIds.mainnet as Record<string, string>;
+
+const getJson = async <T>(path: string): Promise<T> => {
+  const resp = await fetch(`${ydsUrl}/${path}`);
+  if (!resp.ok) throw Error(`YDS ${path}: HTTP ${resp.status}`);
+  return resp.json() as Promise<T>;
+};
+
+const getMarkets = async (): Promise<Record<string, InstrumentMarket>> => {
+  const { data } = await getJson<{
+    data: { id: string; tvl?: number; liquidityUsd?: number }[];
+  }>('instruments?includeAll=true');
+  const toUusd = (usd: number | undefined) =>
+    Number.isFinite(usd) && usd! >= 0
+      ? BigInt(Math.floor(usd! * 1e6))
+      : undefined;
+  return Object.fromEntries(
+    data.map(({ id, tvl, liquidityUsd }) => [
+      id,
+      { liquidityUusd: toUusd(liquidityUsd), tvlUusd: toUusd(tvl) },
+    ]),
+  );
+};
+
+const getChainConditions = async (): Promise<
+  Record<string, ChainConditions>
+> => {
+  const { data: gasStates } = await getJson<{
+    data: { chainName: string; current: { usdPerGasDenom: number | null } }[];
+  }>('chains/gas');
+  const entries = await Promise.all(
+    evmChains.map(async chain => {
+      const provider = providers[chainIds[chain]];
+      const history = await provider.send('eth_feeHistory', [
+        `0x${CURRENT_BASE_FEE_BLOCKS.toString(16)}`,
+        'latest',
+        [],
+      ]);
+      // The last entry is the next block's base fee; keep observed blocks.
+      const fees = (history.baseFeePerGas as string[])
+        .slice(0, CURRENT_BASE_FEE_BLOCKS)
+        .map(x => BigInt(x));
+      const currentWei = medianBigint(fees);
+      const usdPerDenom = gasStates.find(s => s.chainName === chain)?.current
+        .usdPerGasDenom;
+      if (!usdPerDenom) return undefined;
+      // wei * units * (USD / 1e18 wei) * 1e6 uusd/USD
+      const uusdPerDenom = BigInt(Math.round(usdPerDenom * 1e6));
+      const stepGasUusd =
+        (currentWei * GAS_UNITS_PER_WITHDRAW_STEP * uusdPerDenom) / 10n ** 18n;
+      return [
+        chain,
+        { gas: checkGas(chain, currentWei), stepGasUusd },
+      ] as const;
+    }),
+  );
+  return Object.fromEntries(entries.filter(e => !!e));
+};
+
+/**
+ * Balances of the portfolio's EVM positions, read on chain: principal ones to
+ * plan, others to report.
+ */
+const getPrincipalBalances = async (
+  status: Awaited<ReturnType<typeof readPortfolioStatus>>,
+) => {
+  const queries = status.positionKeys.flatMap(place => {
+    const kind = classifyPosition(place);
+    if (!kind || !evmChains.includes(kind.chain as EvmChain)) return [];
+    const accountId = status.accountIdByChain[kind.chain];
+    if (!accountId) return [];
+    const { accountAddress } = parseAccountId(accountId as any);
+    return [
+      {
+        place: place as any,
+        chainName: kind.chain as any,
+        address: accountAddress,
+      },
+    ];
+  });
+  if (!queries.length) return {};
+  const { balances } = await getErc20Balances(queries, {
+    evmTokenAddresses,
+    chainNameToChainIdMap: chainIds as any,
+    // Only `getProvider().call` paths are used; an HTTP provider suffices.
+    evmProviders: Object.fromEntries(
+      Object.entries(providers).map(([k, p]) => [k, { getProvider: () => p }]),
+    ) as any,
+  });
+  return Object.fromEntries(
+    balances.map(({ place, balance }) => [place, balance]),
+  ) as Record<string, bigint | undefined>;
+};
+
+const planPortfolio = async (
+  portfolioKey: `portfolio${number}`,
+  markets: Record<string, InstrumentMarket>,
+  chains: Record<string, ChainConditions>,
+) => {
+  const status = await readPortfolioStatus(portfolioKey);
+  const balances = await getPrincipalBalances(status);
+  return {
+    status,
+    plan: planPrincipalPhase({
+      portfolioKey,
+      status,
+      balances,
+      markets,
+      chains,
+      usdcTokenIds,
+    }),
+  };
+};
+
+const planAll = async () => {
+  const [markets, chains] = await Promise.all([
+    getMarkets(),
+    getChainConditions(),
+  ]);
+  const keys = await listPortfolioKeys();
+  const plans: PortfolioPhasePlan[] = [];
+  for (const key of keys) {
+    try {
+      plans.push((await planPortfolio(key, markets, chains)).plan);
+    } catch (err) {
+      console.warn(`⚠️ ${key}: ${err.message}`);
+    }
+  }
+  return { markets, chains, plans };
+};
+
+// ----- flow tracking -----
+
+const readFlowState = async (ref: FlowRef): Promise<string | undefined> => {
+  try {
+    const flow: any = await walletUtils.readPublished(
+      `${portfoliosPath}.${ref.portfolioKey}.flows.${ref.flowKey}` as any,
+    );
+    return flow?.state;
+  } catch {
+    return undefined;
+  }
+};
+
+/** Return an exit code if a wind-down flow blocks the next one. */
+const checkLock = async (state: ToolState): Promise<number | undefined> => {
+  const { inFlight } = state;
+  if (!inFlight) return undefined;
+  const flowState = await readFlowState(inFlight);
+  const label = `${inFlight.portfolioKey}.${inFlight.flowKey} (${inFlight.phase}, tx ${inFlight.txHash})`;
+  if (flowState === 'done') {
+    console.log(`✅ ${label} done`);
+    state.history.push({ ...inFlight, outcome: 'done' });
+    delete state.inFlight;
+    writeState(state);
+    return undefined;
+  }
+  if (flowState === 'fail') {
+    console.log(`❌ ${label} FAILED. Investigate, then run ack-failure.`);
+    return EXIT.refused;
+  }
+  console.log(`⏳ ${label} is ${flowState ?? 'not yet published'}; waiting.`);
+  return EXIT.waiting;
+};
+
+// ----- output -----
+
+const describePlan = (plan: PortfolioPhasePlan) => {
+  const lines = [
+    `${plan.portfolioKey}: move ${formatUsd(plan.moveUusd)} in ${plan.steps.length} step(s)${plan.ready ? '' : ' (busy)'}`,
+  ];
+  for (const d of plan.decisions) {
+    if (d.action === 'empty' || d.balanceUusd === 0n) continue;
+    const bal = d.balanceUusd === undefined ? '?' : formatUsd(d.balanceUusd);
+    const take =
+      d.takeUusd !== undefined ? ` take ${formatUsd(d.takeUusd)}` : '';
+    lines.push(
+      `  ${d.action.padEnd(11)} ${d.place.padEnd(24)} ${bal}${take}${d.reason ? ` (${d.reason})` : ''}`,
+    );
+  }
+  for (const f of plan.flags) lines.push(`  ⚠️ ${f}`);
+  return lines.join('\n');
+};
+
+const describeChains = (chains: Record<string, ChainConditions>) =>
+  Object.entries(chains)
+    .map(
+      ([chain, { gas, stepGasUusd }]) =>
+        `${gas.ok ? '🟢' : '🔴'} ${chain}: base fee ${formatGwei(gas.currentWei)} (limit ${formatGwei(gas.limitWei)}), ~${formatUsd(stepGasUusd)}/step`,
+    )
+    .join('\n');
+
+// ----- commands -----
+
+const cmdReport = async (json: boolean) => {
+  const { chains, plans } = await planAll();
+  const now = new Date().toISOString();
+  mkdirSync(stateDir, { recursive: true });
+  const file = join(
+    stateDir,
+    `report-principal-${now.replace(/[:.]/g, '-')}.json`,
+  );
+  writeFileSync(
+    file,
+    `${stringifyCanonical({ createdAt: now, contract, chains, plans }, 2)}\n`,
+  );
+  if (json) {
+    console.log(stringifyCanonical({ file, plans }, 2));
+    return EXIT.ok;
+  }
+  console.log(describeChains(chains));
+  const totals = new Map<string, { count: number; uusd: bigint }>();
+  for (const plan of plans) {
+    for (const d of plan.decisions) {
+      const t = totals.get(d.action) ?? { count: 0, uusd: 0n };
+      t.count += 1;
+      t.uusd += d.balanceUusd ?? 0n;
+      totals.set(d.action, t);
+    }
+    if (plan.steps.length || plan.flags.length) console.log(describePlan(plan));
+  }
+  console.log('\nPositions by action:');
+  for (const [action, { count, uusd }] of totals) {
+    console.log(
+      `  ${action.padEnd(11)} ${String(count).padStart(4)}  ${formatUsd(uusd)}`,
+    );
+  }
+  console.log(`\nReport written to ${file}`);
+  return EXIT.ok;
+};
+
+const cmdNext = async () => {
+  const state = readState();
+  const locked = await checkLock(state);
+  if (locked !== undefined) return locked;
+
+  const { chains, plans } = await planAll();
+  console.log(describeChains(chains));
+  // Smallest first, so that problems show up on small amounts.
+  const candidates = plans
+    .filter(p => p.ready && p.steps.length)
+    .sort((a, b) =>
+      a.moveUusd < b.moveUusd ? -1 : a.moveUusd > b.moveUusd ? 1 : 0,
+    );
+  if (!candidates.length) {
+    const deferred = plans.filter(p =>
+      p.decisions.some(d => d.action === 'deferred' || d.action === 'chunk'),
+    );
+    console.log(
+      deferred.length
+        ? `Nothing can be sent now; ${deferred.length} portfolio(s) have deferred positions. Run report.`
+        : 'Phase complete: no principal positions left to exit.',
+    );
+    return deferred.length ? EXIT.waiting : EXIT.done;
+  }
+  const plan = candidates[0];
+  const gas = Object.fromEntries(
+    [...new Set(plan.steps.map(s => s.dest.slice(1)))].map(chain => [
+      chain,
+      {
+        currentWei: chains[chain].gas.currentWei,
+        limitWei: chains[chain].gas.limitWei,
+      },
+    ]),
+  );
+  const submission: Submission = {
+    version: SUBMISSION_VERSION,
+    contract,
+    phase: 'principal',
+    createdAt: new Date().toISOString(),
+    plan,
+    gas,
+  };
+  const digest = digestOf(submission);
+  const dir = join(stateDir, 'submissions');
+  mkdirSync(dir, { recursive: true });
+  const file = join(
+    dir,
+    `${submission.createdAt.replace(/[:.]/g, '-')}-${plan.portfolioKey}-principal.json`,
+  );
+  writeFileSync(file, `${stringifyCanonical(submission, 2)}\n`);
+  console.log(`\n${describePlan(plan)}`);
+  console.log(
+    `\n${candidates.length - 1} more portfolio(s) ready after this one.`,
+  );
+  console.log(`\nSubmission: ${file}\nDigest:     ${digest}`);
+  console.log(
+    `\nTo send it, within ${SUBMISSION_MAX_AGE_MS / 60_000} minutes:\n  ./scripts/wind-down-tool.ts submit ${file} --confirm ${digest}`,
+  );
+  return EXIT.ok;
+};
+
+const cmdSubmit = async (
+  file: string,
+  confirm: string | undefined,
+  dryRun: boolean,
+) => {
+  const submission = parseWithBigints<Submission>(readFileSync(file, 'utf8'));
+  const digest = digestOf(submission);
+  if (confirm !== digest) {
+    console.log(
+      `Refused: --confirm must be the digest of ${file}, ${digest}. Review the file first.`,
+    );
+    return EXIT.refused;
+  }
+  if (submission.contract !== contract) {
+    console.log(
+      `Refused: the submission is for ${submission.contract}, not ${contract}.`,
+    );
+    return EXIT.refused;
+  }
+  const age = Date.now() - Date.parse(submission.createdAt);
+  if (!(age >= 0 && age <= SUBMISSION_MAX_AGE_MS)) {
+    console.log(
+      `Refused: the submission is ${Math.round(age / 60_000)} minutes old. Run next again.`,
+    );
+    return EXIT.refused;
+  }
+  const state = readState();
+  const locked = await checkLock(state);
+  if (locked !== undefined) return locked;
+
+  const confirmed = submission.plan;
+  const [markets, chains] = await Promise.all([
+    getMarkets(),
+    getChainConditions(),
+  ]);
+  const { status, plan: fresh } = await planPortfolio(
+    confirmed.portfolioKey,
+    markets,
+    chains,
+  );
+  const problems = compareWithConfirmed(confirmed, fresh);
+  if (problems.length) {
+    console.log(
+      `Refused: ${confirmed.portfolioKey} changed since review:\n  ${problems.join('\n  ')}\nRun next again.`,
+    );
+    return EXIT.refused;
+  }
+
+  const { USDC, BLD } = walletUtils.agoricNames.brand as unknown as Record<
+    string,
+    Brand<'nat'>
+  >;
+  const steps = fresh.steps.map(({ amount, fee, ...rest }) => ({
+    ...rest,
+    amount: AmountMath.make(USDC, amount),
+    fee: AmountMath.make(BLD, fee),
+  }));
+  const observations = {
+    balances: {},
+    instrumentTvls: {},
+    holdings: fresh.holdings,
+  };
+  const args = [
+    fresh.portfolioId,
+    fresh.syncState,
+    fresh.type,
+    steps,
+    observations,
+  ] as const;
+  if (dryRun) {
+    console.log('Dry run; would send startWindDown with:');
+    console.log(stringifyCanonical({ args }, 2));
+    return EXIT.ok;
+  }
+
+  const mnemonic =
+    env.MNEMONIC ||
+    (console.error('MNEMONIC is required to submit'), process.exit(EXIT.error));
+  const signer = await makeSigningSmartWalletKit(
+    { connectWithSigner: SigningStargateClient.connectWithSigner, walletUtils },
+    mnemonic,
+  );
+  console.log(`Signing as ${signer.address}`);
+  const walletStore = reflectWalletStore(signer, {
+    setTimeout,
+    makeNonce: makeNowISO(Date.now),
+    fee: { gas: '400000', amount: [{ denom: 'ubld', amount: '10000' }] },
+  });
+  const planner = walletStore.get<PortfolioPlanner>('planner');
+  // Waits for the wallet's invocation result, so a rejection throws here.
+  const { tx } = await (planner as any).startWindDown(...args);
+  const flowKey = `flow${status.flowCount + 1}` as const;
+  state.inFlight = {
+    portfolioKey: fresh.portfolioKey,
+    flowKey,
+    phase: submission.phase,
+    digest,
+    txHash: tx.transactionHash,
+    submittedAt: new Date().toISOString(),
+  };
+  writeState(state);
+  const after = await readPortfolioStatus(fresh.portfolioKey);
+  if (after.flowCount !== status.flowCount + 1) {
+    console.log(
+      `⚠️ expected flowCount ${status.flowCount + 1}, saw ${after.flowCount}; check ${statePath}`,
+    );
+  }
+  console.log(
+    `Sent ${fresh.portfolioKey}.${flowKey} in tx ${tx.transactionHash}`,
+  );
+  return EXIT.ok;
+};
+
+const cmdStatus = async () => {
+  const state = readState();
+  if (!state.inFlight) {
+    console.log(`No flow in flight. ${state.history.length} completed.`);
+    return EXIT.ok;
+  }
+  return (await checkLock(state)) ?? EXIT.ok;
+};
+
+const cmdAckFailure = () => {
+  const state = readState();
+  if (!state.inFlight) {
+    console.log('No flow in flight.');
+    return EXIT.ok;
+  }
+  state.history.push({ ...state.inFlight, outcome: 'fail (acknowledged)' });
+  delete state.inFlight;
+  writeState(state);
+  console.log('Cleared.');
+  return EXIT.ok;
+};
+
+const { positionals, values } = parseArgs({
+  args: process.argv.slice(2),
+  allowPositionals: true,
+  options: {
+    confirm: { type: 'string' },
+    'dry-run': { type: 'boolean' },
+    json: { type: 'boolean' },
+  },
+});
+const [command, ...rest] = positionals;
+const run = async (): Promise<number> => {
+  switch (command) {
+    case 'report':
+      return cmdReport(!!values.json);
+    case 'next':
+      return cmdNext();
+    case 'submit':
+      if (rest.length !== 1) break;
+      return cmdSubmit(rest[0], values.confirm, !!values['dry-run']);
+    case 'status':
+      return cmdStatus();
+    case 'ack-failure':
+      return cmdAckFailure();
+    default:
+  }
+  console.error(usage);
+  return EXIT.error;
+};
+run().then(
+  code => process.exit(code),
+  err => {
+    console.error(err);
+    process.exit(EXIT.error);
+  },
+);
