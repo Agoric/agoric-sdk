@@ -18,7 +18,9 @@
  *
  * Environment (also read from `$DOTENV`, default `.env.wind-down`):
  * CONTRACT_INSTANCE (ymax0 | ymax1), ALCHEMY_API_KEY, MNEMONIC (submit only),
- * AGORIC_NET (default main), YDS_URL (default per instance), STATE_DIR.
+ * AGORIC_NET (default main), YDS_URL (default per instance), STATE_DIR,
+ * EXCLUDE_PORTFOLIOS_YMAX0 / EXCLUDE_PORTFOLIOS_YMAX1 (comma-separated ids to
+ * leave alone).
  */
 import '@endo/init/pre-remoting.js';
 import '../src/shims.cjs';
@@ -121,6 +123,22 @@ const ydsUrl = (
   (contract === 'ymax0' ? 'https://main0.ymax.app' : 'https://ymax.app')
 ).replace(/\/*$/, '');
 const stateDir = env.STATE_DIR || join('wind-down-state', contract);
+
+/** Portfolios never planned or sent, per contract, e.g. `83,109,119`. */
+const excludeVar = `EXCLUDE_PORTFOLIOS_${contract.toUpperCase()}`;
+const excludedKeys = new Set(
+  (env[excludeVar] ?? '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean)
+    .map(s => {
+      if (!/^(portfolio)?\d+$/.test(s)) {
+        console.error(`${excludeVar}: not a portfolio id: ${s}`);
+        process.exit(EXIT.error);
+      }
+      return s.startsWith('portfolio') ? s : `portfolio${s}`;
+    }),
+);
 const statePath = join(stateDir, 'state.json');
 
 type FlowRef = {
@@ -309,12 +327,20 @@ const planAll = async () => {
   ]);
   const keys = await listPortfolioKeys();
   const plans: PortfolioPhasePlan[] = [];
+  const excluded: string[] = [];
   for (const key of keys) {
+    if (excludedKeys.has(key)) {
+      excluded.push(key);
+      continue;
+    }
     try {
       plans.push((await planPortfolio(key, markets, chains)).plan);
     } catch (err) {
       console.warn(`⚠️ ${key}: ${err.message}`);
     }
+  }
+  if (excluded.length) {
+    console.log(`Excluded by ${excludeVar}: ${excluded.join(', ')}`);
   }
   return { markets, chains, plans };
 };
@@ -511,6 +537,12 @@ const cmdSubmit = async (
   if (locked !== undefined) return locked;
 
   const confirmed = submission.plan;
+  if (excludedKeys.has(confirmed.portfolioKey)) {
+    console.log(
+      `Refused: ${confirmed.portfolioKey} is excluded by ${excludeVar}.`,
+    );
+    return EXIT.refused;
+  }
   const [markets, chains] = await Promise.all([
     getMarkets(),
     getChainConditions(),
