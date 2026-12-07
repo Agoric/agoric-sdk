@@ -134,6 +134,12 @@ import type {
 
 const compareBigints = (a: bigint, b: bigint) => (a > b ? 1 : a < b ? -1 : 0);
 
+/**
+ * Ymax is winding down (AGO-1813): never start auto-rebalance flows. Kept as
+ * a constant so the auto-rebalance code stays in place.
+ */
+const YMAX_WIND_DOWN = true;
+
 const stdoutIsTty = process.stdout.isTTY;
 const stderrIsTty = process.stderr.isTTY;
 const inspectOptsForStdout: InspectOptions = { depth: 4, colors: stdoutIsTty };
@@ -670,6 +676,11 @@ export const processPortfolioEvents = async (
     status: StatusFor['portfolio'],
     oldBalancesTimestamp: undefined | IsoTimestamp,
   ): boolean => {
+    // The planner never starts a rebalance on its own during the Ymax
+    // wind-down (AGO-1817), even for portfolios with auto-rebalance enabled.
+    // Flows started by owners, agents and the wind-down still get plans.
+    if (YMAX_WIND_DOWN) return false;
+
     const { enabledAutoFeatures, targetAllocation } = status;
     if (!enabledAutoFeatures?.rebalance || !targetAllocation) return false;
 
