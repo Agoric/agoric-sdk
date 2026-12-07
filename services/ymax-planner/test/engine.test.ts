@@ -927,7 +927,7 @@ test('processPortfolioEvents does not defer when a flow key exists only via flow
   ]);
 });
 
-test('processPortfolioEvents starts auto rebalance when criteria fire', async t => {
+test('processPortfolioEvents never starts auto rebalance during the wind-down', async t => {
   const nobleBalance = makeDeposit(0n);
   const usdnBalance = makeDeposit(25_000_000n);
   const kit = await fakePortfolioKit({
@@ -940,7 +940,7 @@ test('processPortfolioEvents starts auto rebalance when criteria fire', async t 
   const portfolioStatus: StatusFor['portfolio'] = harden({
     ...initialPortfolioStatus,
     positionKeys: ['USDN'],
-    // USDN is removed, and USDNVault must not be entered.
+    // USDN is removed, which would otherwise trigger a rebalance.
     targetAllocation: { USDNVault: 1n },
     enabledAutoFeatures: { rebalance: true },
   });
@@ -967,34 +967,10 @@ test('processPortfolioEvents starts auto rebalance when criteria fire', async t 
   );
 
   t.deepEqual(memory.deferrals, []);
-  const bridgeActions = getBridgeSends().map(invocation => invocation.action);
-  arrayIsLike(t, bridgeActions, [{ method: 'invokeEntry' }]);
-  const action = bridgeActions[0] as InvokeStoreEntryAction;
-  t.like(action, {
-    method: 'invokeEntry',
-    message: { targetName: 'planner', method: 'rebalance' },
-  });
-  const planOrSteps = action.message.args[2] as Array<{
-    dest: string;
-    amount: NatAmount;
-  }>;
-  t.true(Array.isArray(planOrSteps));
-  arrayIsLike(t, action.message.args, [
-    portfolioId,
-    {
-      syncState: {
-        policyVersion: portfolioStatus.policyVersion,
-        rebalanceCount: portfolioStatus.rebalanceCount,
-      },
-      agentMemo: 'mock-nonce',
-    },
-    planOrSteps,
-  ]);
-  arrayIsLike(
-    t,
-    planOrSteps,
-    [{ src: 'USDN', dest: '@noble', amount: usdnBalance }],
-    'auto rebalance exits the removed instrument and enters none',
+  t.deepEqual(
+    getBridgeSends().map(invocation => invocation.action),
+    [],
+    'no auto rebalance during the wind-down',
   );
   t.deepEqual(
     memory.portfolioRecordForKey?.get(`portfolio${portfolioId}`)?.status,
@@ -1003,7 +979,7 @@ test('processPortfolioEvents starts auto rebalance when criteria fire', async t 
   );
 });
 
-test('processPortfolioEvents scans remembered portfolios when there are no events', async t => {
+test('processPortfolioEvents scans remembered portfolios without auto rebalancing', async t => {
   const nobleBalance = makeDeposit(0n);
   const usdnBalance = makeDeposit(25_000_000n);
   const kit = await fakePortfolioKit({
@@ -1036,10 +1012,11 @@ test('processPortfolioEvents scans remembered portfolios when there are no event
 
   await processPortfolioEvents([], blockHeight, memory, powers);
 
-  const bridgeActions = getBridgeSends().map(invocation => invocation.action);
-  arrayIsLike(t, bridgeActions, [
-    { method: 'invokeEntry', message: { method: 'rebalance' } },
-  ]);
+  t.deepEqual(
+    getBridgeSends().map(invocation => invocation.action),
+    [],
+    'no auto rebalance during the wind-down',
+  );
 });
 
 test('processPortfolioEvents rebalances against latest balances', async t => {
@@ -1075,69 +1052,6 @@ test('processPortfolioEvents rebalances against latest balances', async t => {
     getBridgeSends().map(invocation => invocation.action),
     [],
   );
-});
-
-test('processPortfolioEvents continues auto scan after portfolio error', async t => {
-  const kit = await fakePortfolioKit({
-    accounts: { noble: makeDeposit(0n) },
-    otherBalances: { usdn: makeDeposit(25_000_000n) },
-  });
-  const { blockHeight, portfolioId, initialPortfolioStatus, powers } = kit;
-  const { consoleWrites, getBridgeSends } = kit.testPowers;
-  const badPortfolioKey = `portfolio${portfolioId}` as const;
-  const goodPortfolioId = portfolioId + 1;
-  const goodPortfolioKey = `portfolio${goodPortfolioId}` as const;
-  const commonStatus = {
-    ...initialPortfolioStatus,
-    positionKeys: ['USDN'] as InstrumentId[],
-    enabledAutoFeatures: { rebalance: true },
-  };
-  const badPortfolioStatus: StatusFor['portfolio'] = harden({
-    ...commonStatus,
-    targetAllocation: { USDN: 0n },
-  });
-  const goodPortfolioStatus: StatusFor['portfolio'] = harden({
-    ...commonStatus,
-    targetAllocation: { USDNVault: 1n },
-  });
-  const memory = makePortfoliosMemory();
-  memory.portfolioRecordForKey.set(badPortfolioKey, {
-    atBlockHeight: 0n,
-    status: badPortfolioStatus,
-  });
-  memory.portfolioRecordForKey.set(goodPortfolioKey, {
-    atBlockHeight: 0n,
-    status: goodPortfolioStatus,
-  });
-  for (const portfolioKey of [badPortfolioKey, goodPortfolioKey]) {
-    memory.snapshots.set(portfolioKey, { fingerprint: '', repeats: 0 });
-    memory.balanceCache.set(portfolioKey, {
-      isoTimestamp: EPOCH_TIMESTAMP,
-      uusdcBalances: {
-        '@noble': makeDeposit(0n),
-        USDN: makeDeposit(25_000_000n),
-      },
-      tokenBalances: [],
-    });
-  }
-
-  await processPortfolioEvents([], blockHeight, memory, powers);
-
-  t.true(
-    consoleWrites.some(
-      ({ level, args }) =>
-        level === 'warn' &&
-        typeof args[0] === 'string' &&
-        args[0].startsWith(`[${badPortfolioKey}.autoRebalance] ⚠️ `),
-    ),
-    'bad portfolio scan error is logged',
-  );
-  const bridgeActions = getBridgeSends().map(invocation => invocation.action);
-  arrayIsLike(t, bridgeActions, [
-    { method: 'invokeEntry', message: { method: 'rebalance' } },
-  ]);
-  const action = bridgeActions[0] as InvokeStoreEntryAction;
-  t.is(action.message.args[0], goodPortfolioId);
 });
 
 test('startFlow logs include traceId prefix', async t => {
