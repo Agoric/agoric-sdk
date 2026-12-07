@@ -291,6 +291,67 @@ func TestSignedNestedAndFeeGrant(t *testing.T) {
 	require.EqualValues(t, 10000, f.balance(f.listed.addr))
 }
 
+func TestSignedRecoveryAuthzRevoke(t *testing.T) {
+	f := newRecoveryFixture(t, true)
+	authorization := authz.NewGenericAuthorization(sdk.MsgTypeURL(&stakingtypes.MsgDelegate{}))
+	require.NoError(t, f.app.AuthzKeeper.SaveGrant(f.ctx, f.other.addr, f.recovery.addr, authorization, nil))
+	require.NoError(t, f.app.FeeGrantKeeper.GrantAllowance(f.ctx, f.other.addr, f.payer.addr,
+		&feegrant.BasicAllowance{SpendLimit: recoveryCoins(10)}))
+
+	revoke := &authz.MsgRevoke{
+		Granter: f.listed.addr.String(), Grantee: f.other.addr.String(), MsgTypeUrl: authorization.MsgTypeURL(),
+	}
+	foreignRevoke := &authz.MsgRevoke{
+		Granter: f.recovery.addr.String(), Grantee: revoke.Grantee, MsgTypeUrl: revoke.MsgTypeUrl,
+	}
+	require.NoError(t, f.app.AuthzKeeper.SaveGrant(f.ctx, f.other.addr, f.listed.addr,
+		authz.NewGenericAuthorization(sdk.MsgTypeURL(revoke)), nil))
+	nested := authz.NewMsgExec(f.other.addr, []sdk.Msg{revoke})
+	fee := recoveryCoins(1)
+
+	for _, tt := range []struct {
+		name           string
+		msg            sdk.Msg
+		payer, granter sdk.AccAddress
+		fee            sdk.Coins
+		signers        []recoverySigner
+		wantLockError  bool
+	}{
+		{"implicit payer", revoke, nil, nil, fee, []recoverySigner{f.listed}, true},
+		{"unconfigured payer", revoke, f.other.addr, nil, fee, []recoverySigner{f.listed, f.other}, true},
+		{"missing payer signature", revoke, f.payer.addr, nil, fee, []recoverySigner{f.listed}, false},
+		{"fee granter", revoke, f.payer.addr, f.other.addr, fee, []recoverySigner{f.listed, f.payer}, true},
+		{"zero fee", revoke, f.payer.addr, nil, nil, []recoverySigner{f.listed, f.payer}, true},
+		{"nested revoke", &nested, f.payer.addr, nil, fee, []recoverySigner{f.other, f.payer}, true},
+		{"another granter's grant", foreignRevoke, f.payer.addr, nil, fee, []recoverySigner{f.listed, f.payer}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NoError(t, f.app.AuthzKeeper.SaveGrant(f.ctx, f.other.addr, f.listed.addr, authorization, nil))
+			payerBefore := f.balance(f.payer.addr)
+			tx := f.signed(t, []sdk.Msg{tt.msg}, tt.payer, tt.granter, tt.fee, tt.signers...)
+			err := f.execute(t, tx, nil)
+			require.Error(t, err)
+			if tt.wantLockError {
+				require.ErrorIs(t, err, recoverylock.ErrLocked)
+			}
+			stored, _ := f.app.AuthzKeeper.GetAuthorization(f.ctx, f.other.addr, f.listed.addr, revoke.MsgTypeUrl)
+			require.Equal(t, authorization, stored)
+			stored, _ = f.app.AuthzKeeper.GetAuthorization(f.ctx, f.other.addr, f.recovery.addr, revoke.MsgTypeUrl)
+			require.Equal(t, authorization, stored)
+			require.EqualValues(t, 10000, f.balance(f.listed.addr))
+			require.EqualValues(t, 10000, f.balance(f.other.addr))
+			require.Equal(t, payerBefore, f.balance(f.payer.addr))
+
+			tx = f.signed(t, []sdk.Msg{revoke}, f.payer.addr, nil, fee, f.listed, f.payer)
+			require.NoError(t, f.execute(t, tx, nil))
+			stored, _ = f.app.AuthzKeeper.GetAuthorization(f.ctx, f.other.addr, f.listed.addr, revoke.MsgTypeUrl)
+			require.Nil(t, stored)
+			require.EqualValues(t, 10000, f.balance(f.listed.addr))
+			require.Equal(t, payerBefore-1, f.balance(f.payer.addr))
+		})
+	}
+}
+
 func TestInternalAuthzDispatch(t *testing.T) {
 	f := newRecoveryFixture(t, true)
 	msg := swingsettypes.NewMsgWalletAction(f.listed.addr, "{}")

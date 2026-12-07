@@ -57,6 +57,9 @@ func (l *Lock) active(ctx sdk.Context) bool {
 
 func (l *Lock) checkRule(ctx sdk.Context, msg sdk.Msg, signer []byte) error {
 	switch m := msg.(type) {
+	case *authz.MsgRevoke:
+		// The SDK requires the granter's signature and uses the granter in the grant key.
+		return nil
 	case *banktypes.MsgSend:
 		return l.checkDestination(m.ToAddress)
 	case *banktypes.MsgMultiSend:
