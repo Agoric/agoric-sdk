@@ -68,8 +68,14 @@ export type InstrumentMarket = {
 };
 
 export type ChainConditions = {
+  /** The spike gate, on the base fee alone. */
   gas: GasCheck;
-  /** Estimated cost of one step's EVM gas, at current prices. */
+  /** Current median priority fee (tip), in wei per gas unit. */
+  priorityFeeWei?: bigint;
+  /**
+   * Estimated cost of one step's EVM gas at current prices: base fee plus
+   * tip, and on OP-stack chains the L1 data fee.
+   */
   stepGasUusd: Uusd;
 };
 

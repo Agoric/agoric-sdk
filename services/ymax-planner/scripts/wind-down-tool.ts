@@ -184,6 +184,8 @@ const writeState = (state: ToolState) => {
 
 // ----- chain and API access -----
 
+const bigintMax = (a: bigint, b: bigint) => (a > b ? a : b);
+
 const delay = (ms: number) =>
   new Promise<void>(resolve => setTimeout(resolve, ms));
 const networkConfig = await fetchEnvNetworkConfig({
@@ -272,17 +274,33 @@ const getChainConditions = async (): Promise<
       const history = await provider.send('eth_feeHistory', [
         `0x${CURRENT_BASE_FEE_BLOCKS.toString(16)}`,
         'latest',
-        [],
+        // Median tip of each block, for the cost estimate.
+        [50],
       ]);
       // The last entry is the next block's base fee; keep observed blocks.
       const fees = (history.baseFeePerGas as string[])
         .slice(0, CURRENT_BASE_FEE_BLOCKS)
         .map(x => BigInt(x));
       const currentWei = medianBigint(fees);
+      // The gate looks at the base fee only, since that is what spikes, but
+      // a step pays a tip too. Recent blocks' median tip and the node's
+      // suggestion each come out far lower than the other on some chains
+      // (Optimism, Avalanche), so take the larger: overestimating the cost
+      // only leaves a little more dust.
+      const tips = ((history.reward ?? []) as string[][]).map(r =>
+        BigInt(r?.[0] ?? 0),
+      );
+      const suggestedTip = BigInt(
+        await provider.send('eth_maxPriorityFeePerGas', []),
+      );
+      const priorityFeeWei = bigintMax(
+        tips.length ? medianBigint(tips) : 0n,
+        suggestedTip,
+      );
       const usdPerDenom = gasStates.find(s => s.chainName === chain)?.current
         .usdPerGasDenom;
       if (!usdPerDenom) return undefined;
-      let stepWei = currentWei * GAS_UNITS_PER_WITHDRAW_STEP;
+      let stepWei = (currentWei + priorityFeeWei) * GAS_UNITS_PER_WITHDRAW_STEP;
       if (OP_STACK_CHAINS.includes(chain)) {
         const data = `${GET_L1_FEE_UPPER_BOUND}${L1_FEE_TX_BYTES.toString(16).padStart(64, '0')}`;
         stepWei += BigInt(
@@ -294,7 +312,7 @@ const getChainConditions = async (): Promise<
       const stepGasUusd = (stepWei * uusdPerDenom) / 10n ** 18n;
       return [
         chain,
-        { gas: checkGas(chain, currentWei), stepGasUusd },
+        { gas: checkGas(chain, currentWei), priorityFeeWei, stepGasUusd },
       ] as const;
     }),
   );
@@ -467,8 +485,8 @@ const describePlan = (plan: PortfolioPhasePlan) => {
 const describeChains = (chains: Record<string, ChainConditions>) =>
   Object.entries(chains)
     .map(
-      ([chain, { gas, stepGasUusd }]) =>
-        `${gas.ok ? '🟢' : '🔴'} ${chain}: base fee ${formatGwei(gas.currentWei)} (limit ${formatGwei(gas.limitWei)}), ~${formatUsd(stepGasUusd)}/step`,
+      ([chain, { gas, priorityFeeWei, stepGasUusd }]) =>
+        `${gas.ok ? '🟢' : '🔴'} ${chain}: base fee ${formatGwei(gas.currentWei)} (limit ${formatGwei(gas.limitWei)}), tip ${formatGwei(priorityFeeWei ?? 0n)}, ~${formatUsd(stepGasUusd)}/step`,
     )
     .join('\n');
 
