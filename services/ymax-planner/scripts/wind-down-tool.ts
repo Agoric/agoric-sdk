@@ -11,7 +11,8 @@
  * - `submit <file> --confirm <digest>`: plan the portfolio again, check that
  *   nothing material changed, and send it as the planner.
  * - `status`: show the flow in flight, if any.
- * - `ack-failure`: clear a failed flow from the lock, after looking into it.
+ * - `ack-failure`: clear a failed or unknown-outcome submission from the lock,
+ *   after looking into it.
  *
  * Exit codes, for agents: 0 ok, 2 waiting for a running flow, 3 nothing left
  * to do, 4 refused or needs attention, 1 error.
@@ -95,7 +96,7 @@ const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
   next                                 write the next submission file
   submit <file> --confirm <digest> [--dry-run]
   status                               show the flow in flight
-  ack-failure                          clear a failed flow from the lock
+  ack-failure                          clear a failed or unknown submission
 
 Phase: only "principal" (Aave and Compound exits) so far.`;
 
@@ -146,8 +147,14 @@ type FlowRef = {
   flowKey: `flow${number}`;
   phase: string;
   digest: string;
-  txHash: string;
+  /** Absent until the broadcast is known to have succeeded. */
+  txHash?: string;
   submittedAt: string;
+  /**
+   * Set while the outcome of the submission is unknown: recorded before
+   * broadcasting, and kept if sending or waiting for the result fails.
+   */
+  pending?: string;
 };
 type ToolState = {
   inFlight?: FlowRef;
@@ -328,6 +335,7 @@ const planAll = async () => {
   const keys = await listPortfolioKeys();
   const plans: PortfolioPhasePlan[] = [];
   const excluded: string[] = [];
+  const failed: { portfolioKey: string; error: string }[] = [];
   for (const key of keys) {
     if (excludedKeys.has(key)) {
       excluded.push(key);
@@ -337,12 +345,13 @@ const planAll = async () => {
       plans.push((await planPortfolio(key, markets, chains)).plan);
     } catch (err) {
       console.warn(`⚠️ ${key}: ${err.message}`);
+      failed.push({ portfolioKey: key, error: err.message });
     }
   }
   if (excluded.length) {
     console.log(`Excluded by ${excludeVar}: ${excluded.join(', ')}`);
   }
-  return { markets, chains, plans };
+  return { markets, chains, plans, failed };
 };
 
 // ----- flow tracking -----
@@ -363,7 +372,7 @@ const checkLock = async (state: ToolState): Promise<number | undefined> => {
   const { inFlight } = state;
   if (!inFlight) return undefined;
   const flowState = await readFlowState(inFlight);
-  const label = `${inFlight.portfolioKey}.${inFlight.flowKey} (${inFlight.phase}, tx ${inFlight.txHash})`;
+  const label = `${inFlight.portfolioKey}.${inFlight.flowKey} (${inFlight.phase}, tx ${inFlight.txHash ?? 'unknown'})`;
   if (flowState === 'done') {
     console.log(`✅ ${label} done`);
     state.history.push({ ...inFlight, outcome: 'done' });
@@ -373,6 +382,14 @@ const checkLock = async (state: ToolState): Promise<number | undefined> => {
   }
   if (flowState === 'fail') {
     console.log(`❌ ${label} FAILED. Investigate, then run ack-failure.`);
+    return EXIT.refused;
+  }
+  if (flowState === undefined && inFlight.pending) {
+    // The flow may still appear, or the submission may never have landed.
+    // Don't guess: another submission could run concurrently with it.
+    console.log(
+      `❓ ${label}: outcome unknown (${inFlight.pending}), and the flow is not published. Check the planner wallet's transactions; wait, or run ack-failure once sure it was not sent.`,
+    );
     return EXIT.refused;
   }
   console.log(`⏳ ${label} is ${flowState ?? 'not yet published'}; waiting.`);
@@ -409,7 +426,7 @@ const describeChains = (chains: Record<string, ChainConditions>) =>
 // ----- commands -----
 
 const cmdReport = async (json: boolean) => {
-  const { chains, plans } = await planAll();
+  const { chains, plans, failed } = await planAll();
   const now = new Date().toISOString();
   mkdirSync(stateDir, { recursive: true });
   const file = join(
@@ -418,10 +435,10 @@ const cmdReport = async (json: boolean) => {
   );
   writeFileSync(
     file,
-    `${stringifyCanonical({ createdAt: now, contract, chains, plans }, 2)}\n`,
+    `${stringifyCanonical({ createdAt: now, contract, chains, plans, failed }, 2)}\n`,
   );
   if (json) {
-    console.log(stringifyCanonical({ file, plans }, 2));
+    console.log(stringifyCanonical({ file, plans, failed }, 2));
     return EXIT.ok;
   }
   console.log(describeChains(chains));
@@ -441,6 +458,11 @@ const cmdReport = async (json: boolean) => {
       `  ${action.padEnd(11)} ${String(count).padStart(4)}  ${formatUsd(uusd)}`,
     );
   }
+  if (failed.length) {
+    console.log(
+      `\n⚠️ Could not plan: ${failed.map(f => f.portfolioKey).join(', ')}`,
+    );
+  }
   console.log(`\nReport written to ${file}`);
   return EXIT.ok;
 };
@@ -450,7 +472,7 @@ const cmdNext = async () => {
   const locked = await checkLock(state);
   if (locked !== undefined) return locked;
 
-  const { chains, plans } = await planAll();
+  const { chains, plans, failed } = await planAll();
   console.log(describeChains(chains));
   // Smallest first, so that problems show up on small amounts.
   const candidates = plans
@@ -459,15 +481,30 @@ const cmdNext = async () => {
       a.moveUusd < b.moveUusd ? -1 : a.moveUusd > b.moveUusd ? 1 : 0,
     );
   if (!candidates.length) {
-    const deferred = plans.filter(p =>
-      p.decisions.some(d => d.action === 'deferred' || d.action === 'chunk'),
+    if (failed.length) {
+      console.log(
+        `Could not plan ${failed.map(f => f.portfolioKey).join(', ')}; the phase can't be called complete.`,
+      );
+      return EXIT.refused;
+    }
+    // Anything still to take, including exits on busy portfolios.
+    const remaining = plans.filter(p =>
+      p.decisions.some(
+        d =>
+          d.action === 'exit' ||
+          d.action === 'chunk' ||
+          d.action === 'deferred',
+      ),
     );
-    console.log(
-      deferred.length
-        ? `Nothing can be sent now; ${deferred.length} portfolio(s) have deferred positions. Run report.`
-        : 'Phase complete: no principal positions left to exit.',
-    );
-    return deferred.length ? EXIT.waiting : EXIT.done;
+    if (remaining.length) {
+      const busy = remaining.filter(p => !p.ready).map(p => p.portfolioKey);
+      console.log(
+        `Nothing can be sent now; ${remaining.length} portfolio(s) still have principal positions${busy.length ? `, busy: ${busy.join(', ')}` : ''}. Run report.`,
+      );
+      return EXIT.waiting;
+    }
+    console.log('Phase complete: no principal positions left to exit.');
+    return EXIT.done;
   }
   const plan = candidates[0];
   const gas = Object.fromEntries(
@@ -601,17 +638,33 @@ const cmdSubmit = async (
     fee: { gas: '400000', amount: [{ denom: 'ubld', amount: '10000' }] },
   });
   const planner = walletStore.get<PortfolioPlanner>('planner');
-  // Waits for the wallet's invocation result, so a rejection throws here.
-  const { tx } = await (planner as any).startWindDown(...args);
   const flowKey = `flow${status.flowCount + 1}` as const;
-  state.inFlight = {
+  // Take the lock before broadcasting: if anything below fails, the flow may
+  // still have started, and the next submission must not run alongside it.
+  const inFlight: FlowRef = {
     portfolioKey: fresh.portfolioKey,
     flowKey,
     phase: submission.phase,
     digest,
-    txHash: tx.transactionHash,
     submittedAt: new Date().toISOString(),
+    pending: 'broadcasting',
   };
+  state.inFlight = inFlight;
+  writeState(state);
+  let tx;
+  try {
+    // Waits for the wallet's invocation result, so a rejection throws here.
+    ({ tx } = await (planner as any).startWindDown(...args));
+  } catch (err) {
+    inFlight.pending = `submit failed: ${err.message}`;
+    writeState(state);
+    console.log(
+      `❓ ${fresh.portfolioKey}.${flowKey}: ${inFlight.pending}\nThe transaction may or may not have landed; the lock stays until the flow is published or ack-failure is run.`,
+    );
+    return EXIT.refused;
+  }
+  inFlight.txHash = tx.transactionHash;
+  delete inFlight.pending;
   writeState(state);
   const after = await readPortfolioStatus(fresh.portfolioKey);
   if (after.flowCount !== status.flowCount + 1) {
@@ -628,7 +681,7 @@ const cmdSubmit = async (
 const cmdStatus = async () => {
   const state = readState();
   if (!state.inFlight) {
-    console.log(`No flow in flight. ${state.history.length} completed.`);
+    console.log(`No flow in flight. ${state.history.length} in history.`);
     return EXIT.ok;
   }
   return (await checkLock(state)) ?? EXIT.ok;
@@ -640,7 +693,12 @@ const cmdAckFailure = () => {
     console.log('No flow in flight.');
     return EXIT.ok;
   }
-  state.history.push({ ...state.inFlight, outcome: 'fail (acknowledged)' });
+  state.history.push({
+    ...state.inFlight,
+    outcome: state.inFlight.pending
+      ? `cleared by ack-failure (${state.inFlight.pending})`
+      : 'cleared by ack-failure',
+  });
   delete state.inFlight;
   writeState(state);
   console.log('Cleared.');
