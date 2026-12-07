@@ -322,6 +322,16 @@ const getPrincipalBalances = async (
       },
     ];
   });
+  // USDC held by the portfolio's accounts on EVM chains, for chain totals.
+  for (const [chain, accountId] of Object.entries(status.accountIdByChain)) {
+    if (!evmChains.includes(chain as EvmChain)) continue;
+    const { accountAddress } = parseAccountId(accountId as any);
+    queries.push({
+      place: `@${chain}` as any,
+      chainName: chain as any,
+      address: accountAddress,
+    });
+  }
   if (!queries.length) return {};
   const { balances } = await getErc20Balances(queries, {
     evmTokenAddresses,
@@ -334,6 +344,14 @@ const getPrincipalBalances = async (
   return Object.fromEntries(
     balances.map(({ place, balance }) => [place, balance]),
   ) as Record<string, bigint | undefined>;
+};
+
+/** The chain an EVM owner is paid on: that of its `sourceAccountId`. */
+const payoutChainOf = (sourceAccountId: string | undefined) => {
+  if (!sourceAccountId) return undefined;
+  const caip = sourceAccountId.split(':').slice(0, 2).join(':');
+  const entry = Object.entries(chainIds).find(([_c, id]) => id === caip);
+  return entry?.[0];
 };
 
 const planPortfolio = async (
@@ -352,6 +370,7 @@ const planPortfolio = async (
       markets,
       chains,
       usdcTokenIds,
+      payoutChain: payoutChainOf(status.sourceAccountId),
     }),
   };
 };
@@ -430,7 +449,7 @@ const checkLock = async (state: ToolState): Promise<number | undefined> => {
 
 const describePlan = (plan: PortfolioPhasePlan) => {
   const lines = [
-    `${plan.portfolioKey}: move ${formatUsd(plan.moveUusd)} in ${plan.steps.length} step(s)${plan.ready ? '' : ' (busy)'}`,
+    `${plan.portfolioKey}: move ${formatUsd(plan.moveUusd)} in ${plan.steps.length} step(s)${plan.ready ? '' : ' (busy)'}; paid on ${plan.payoutChain ?? 'no EVM chain'}`,
   ];
   for (const d of plan.decisions) {
     if (d.action === 'empty' || d.balanceUusd === 0n) continue;

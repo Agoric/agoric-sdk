@@ -159,6 +159,7 @@ test('planPrincipalPhase: one rebalance flow of exits and chunks', t => {
     },
     chains: { Arbitrum: okChain() },
     usdcTokenIds: { Arbitrum: USDC_ARB },
+    payoutChain: 'Arbitrum',
   });
   t.is(plan.portfolioId, 12);
   t.is(plan.type, 'rebalance');
@@ -210,10 +211,11 @@ test('planPrincipalPhase: busy and cosmos-owned portfolios are flagged', t => {
     portfolioKey: 'portfolio3',
     status: {
       ...status,
+      positionKeys: ['Aave_Arbitrum'],
       sourceAccountId: undefined,
       flowsRunning: { flow2: {} },
     },
-    balances: { Aave_Arbitrum: usd(50) },
+    balances: { Aave_Arbitrum: usd(50), '@Arbitrum': 0n },
     markets: { Aave_Arbitrum: { liquidityUusd: usd(1e7) } },
     chains: { Arbitrum: okChain() },
     usdcTokenIds: { Arbitrum: USDC_ARB },
@@ -221,6 +223,69 @@ test('planPrincipalPhase: busy and cosmos-owned portfolios are flagged', t => {
   t.false(plan.ready);
   t.true(plan.flags.includes('flows running: flow2'));
   t.true(plan.flags.includes('cosmos-owned portfolio (no EVM owner)'));
+});
+
+test('planPrincipalPhase: chains under $1 in all are left alone, except the payout chain', t => {
+  const plan = planPrincipalPhase({
+    portfolioKey: 'portfolio5',
+    status: {
+      ...status,
+      positionKeys: [
+        'Aave_Arbitrum',
+        'Aave_Base',
+        'Compound_Base',
+        'Aave_Optimism',
+      ],
+    },
+    balances: {
+      // Arbitrum, the payout chain: $0.60 in all, still exited
+      Aave_Arbitrum: usd(0.5),
+      '@Arbitrum': usd(0.1),
+      // Base: $0.90 in all, left alone
+      Aave_Base: usd(0.4),
+      Compound_Base: usd(0.3),
+      '@Base': usd(0.2),
+      // Optimism: $1.10 in all, exited
+      Aave_Optimism: usd(0.6),
+      '@Optimism': usd(0.5),
+    },
+    markets: {
+      Aave_Arbitrum: { liquidityUusd: usd(1e7) },
+      Aave_Base: { liquidityUusd: usd(1e7) },
+      Compound_Base: { liquidityUusd: usd(1e7) },
+      Aave_Optimism: { liquidityUusd: usd(1e7) },
+    },
+    chains: { Arbitrum: okChain(0), Base: okChain(0), Optimism: okChain(0) },
+    usdcTokenIds: { Arbitrum: USDC_ARB, Base: USDC_ARB, Optimism: USDC_ARB },
+    payoutChain: 'Arbitrum',
+  });
+  t.is(plan.payoutChain, 'Arbitrum');
+  t.deepEqual(
+    plan.decisions.map(d => [d.place, d.action]),
+    [
+      ['Aave_Arbitrum', 'exit'],
+      ['Aave_Base', 'dust'],
+      ['Aave_Optimism', 'exit'],
+      ['Compound_Base', 'dust'],
+    ],
+  );
+  t.regex(plan.decisions[1].reason!, /Base holds \$0\.9000 in all/);
+});
+
+test('planPrincipalPhase: off the payout chain, an unobserved account defers', t => {
+  const plan = planPrincipalPhase({
+    portfolioKey: 'portfolio5',
+    status: { ...status, positionKeys: ['Aave_Base'] },
+    balances: { Aave_Base: usd(100) },
+    markets: { Aave_Base: { liquidityUusd: usd(1e7) } },
+    chains: { Base: okChain(0) },
+    usdcTokenIds: { Base: USDC_ARB },
+    payoutChain: 'Arbitrum',
+  });
+  t.like(plan.decisions[0], {
+    action: 'deferred',
+    reason: 'Base total not observed',
+  });
 });
 
 const basePlan = () =>
@@ -231,6 +296,7 @@ const basePlan = () =>
     markets: { Aave_Arbitrum: { liquidityUusd: usd(1e7) } },
     chains: { Arbitrum: okChain() },
     usdcTokenIds: { Arbitrum: USDC_ARB },
+    payoutChain: 'Arbitrum',
   });
 
 test('submission digest is stable across a JSON round trip', t => {
@@ -262,6 +328,7 @@ test('compareWithConfirmed tolerates interest but not other changes', t => {
       markets: { Aave_Arbitrum: { liquidityUusd: usd(1e7) } },
       chains: { Arbitrum: okChain() },
       usdcTokenIds: { Arbitrum: USDC_ARB },
+      payoutChain: 'Arbitrum',
     });
   t.deepEqual(compareWithConfirmed(confirmed, withBalance(1_000.5)), []);
   t.is(compareWithConfirmed(confirmed, withBalance(1_020)).length, 1);

@@ -43,6 +43,12 @@ export type WindDownThresholds = {
   maxStepUusd: Uusd;
   /** Flag portfolios moving more than this in one flow. */
   largeFlowUusd: Uusd;
+  /**
+   * Leave a chain alone when everything the portfolio holds there (positions
+   * and account) is less than this, unless it's the chain the owner is paid
+   * on: its proceeds would not be worth moving to the payout chain.
+   */
+  minChainUusd: Uusd;
 };
 
 export const DEFAULT_THRESHOLDS: WindDownThresholds = harden({
@@ -52,6 +58,7 @@ export const DEFAULT_THRESHOLDS: WindDownThresholds = harden({
   tvlBps: 2_500n,
   maxStepUusd: 1_000_000_000_000n,
   largeFlowUusd: 100_000_000_000n,
+  minChainUusd: 1_000_000n,
 });
 
 export type InstrumentMarket = {
@@ -111,6 +118,8 @@ export type PortfolioPhasePlan = {
   portfolioId: number;
   type: 'rebalance';
   syncState: { policyVersion: number; rebalanceCount: number };
+  /** The chain the owner is paid on, if known. */
+  payoutChain?: string;
   /** False while a flow of this portfolio is running. */
   ready: boolean;
   steps: PlainStep[];
@@ -244,11 +253,18 @@ export const planPrincipalPhase = ({
   markets,
   chains,
   usdcTokenIds,
+  payoutChain,
   thresholds = DEFAULT_THRESHOLDS,
 }: {
   portfolioKey: `portfolio${number}`;
   status: PortfolioStatusView;
+  /** Observed balances of positions and of chain accounts (`@Chain`). */
   balances: Partial<Record<string, Uusd>>;
+  /**
+   * The chain the owner is paid on (that of `sourceAccountId`); undefined for
+   * a cosmos-owned portfolio, which has none yet.
+   */
+  payoutChain?: string;
   markets: Partial<Record<string, InstrumentMarket>>;
   chains: Partial<Record<string, ChainConditions>>;
   usdcTokenIds: Partial<Record<string, string>>;
@@ -260,6 +276,22 @@ export const planPrincipalPhase = ({
   const holdings: TypedHoldingDetail[] = [];
   const flags: string[] = [];
   let moveUusd = 0n;
+
+  /** Per chain: total observed, or undefined if any of it wasn't observed. */
+  const chainTotals = new Map<string, Uusd | undefined>();
+  for (const place of status.positionKeys) {
+    const chain = classifyPosition(place)?.chain;
+    if (!chain) continue;
+    if (!chainTotals.has(chain)) chainTotals.set(chain, balances[`@${chain}`]);
+    const total = chainTotals.get(chain);
+    const balance = balances[place];
+    chainTotals.set(
+      chain,
+      total === undefined || balance === undefined
+        ? undefined
+        : total + balance,
+    );
+  }
 
   for (const place of [...status.positionKeys].sort()) {
     const kind = classifyPosition(place);
@@ -285,14 +317,36 @@ export const planPrincipalPhase = ({
       }
       continue;
     }
-    const decision = decidePrincipalPosition({
-      place,
-      chain,
-      balanceUusd,
-      market: markets[place],
-      conditions: chains[chain],
-      thresholds,
-    });
+    const chainTotal = chainTotals.get(chain);
+    let decision: PositionDecision;
+    // Unobserved and empty positions are handled by decidePrincipalPosition.
+    const offPayout = !!balanceUusd && chain !== payoutChain;
+    if (offPayout && chainTotal === undefined) {
+      decision = {
+        place,
+        chain,
+        balanceUusd,
+        action: 'deferred',
+        reason: `${chain} total not observed`,
+      };
+    } else if (offPayout && chainTotal! < thresholds.minChainUusd) {
+      decision = {
+        place,
+        chain,
+        balanceUusd,
+        action: 'dust',
+        reason: `${chain} holds ${formatUsd(chainTotal!)} in all, below ${formatUsd(thresholds.minChainUusd)}, and is not the payout chain`,
+      };
+    } else {
+      decision = decidePrincipalPosition({
+        place,
+        chain,
+        balanceUusd,
+        market: markets[place],
+        conditions: chains[chain],
+        thresholds,
+      });
+    }
     decisions.push(decision);
     const dest = `@${chain}`;
     if (decision.action === 'exit') {
@@ -337,8 +391,11 @@ export const planPrincipalPhase = ({
       flags.push(
         `flows running: ${Object.keys(status.flowsRunning!).join(', ')}`,
       );
-    if (!status.sourceAccountId)
+    if (!status.sourceAccountId) {
       flags.push('cosmos-owned portfolio (no EVM owner)');
+    } else if (!payoutChain) {
+      flags.push(`unknown payout chain for ${status.sourceAccountId}`);
+    }
     if (moveUusd >= thresholds.largeFlowUusd)
       flags.push(`large flow: ${formatUsd(moveUusd)}`);
     for (const d of decisions) {
@@ -360,6 +417,7 @@ export const planPrincipalPhase = ({
       policyVersion: status.policyVersion,
       rebalanceCount: status.rebalanceCount,
     },
+    ...(payoutChain && { payoutChain }),
     ready,
     steps,
     holdings,
