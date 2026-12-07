@@ -19,7 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestManifestFields(t *testing.T) {
+func TestRecoveryLockManifestFields(t *testing.T) {
 	data, err := json.Marshal(params{})
 	require.NoError(t, err)
 	fields, err := strictJSON(data)
@@ -45,7 +45,7 @@ func configuredManifest(t *testing.T) []byte {
 	return out
 }
 
-func TestChainConfigAndEmbeddedWallets(t *testing.T) {
+func TestRecoveryLockChainConfigAndEmbeddedWallets(t *testing.T) {
 	manifestWithPlaceholder := strings.Replace(string(configuredManifest(t)), `"activation_height":10000`,
 		`"activation_height":"SET_BEFORE_TAG"`, 1)
 	cfg, err := configForChain(mainnetChainID, []byte(manifestWithPlaceholder), listedFile, nil)
@@ -91,7 +91,7 @@ func TestChainConfigAndEmbeddedWallets(t *testing.T) {
 	require.ErrorContains(t, err, "count")
 }
 
-func TestKnownTestWallets(t *testing.T) {
+func TestRecoveryLockKnownTestWallets(t *testing.T) {
 	seeds := []string{
 		"recoverylock-test-recovery", "recoverylock-test-listed-0", "recoverylock-test-listed-1",
 		"recoverylock-test-listed-2", "recoverylock-test-fee-payer-0", "recoverylock-test-fee-payer-1",
@@ -112,7 +112,7 @@ func TestKnownTestWallets(t *testing.T) {
 	}
 }
 
-func TestManifestRejectsInvalidJSON(t *testing.T) {
+func TestRecoveryLockManifestRejectsInvalidJSON(t *testing.T) {
 	manifest := string(configuredManifest(t))
 	_, err := decodeParams([]byte(strings.Replace(manifest, "{", `{"list_count":476,`, 1)))
 	require.ErrorContains(t, err, "duplicate JSON key")
@@ -120,7 +120,7 @@ func TestManifestRejectsInvalidJSON(t *testing.T) {
 	require.ErrorContains(t, err, "trailing data")
 }
 
-func TestEmbeddedPlaceholderStartup(t *testing.T) {
+func TestRecoveryLockEmbeddedPlaceholderStartup(t *testing.T) {
 	var output bytes.Buffer
 	logger := log.NewLogger(&output)
 	require.Nil(t, mustConfig("agoric-local", nil, logger))
@@ -130,7 +130,7 @@ func TestEmbeddedPlaceholderStartup(t *testing.T) {
 	})
 }
 
-func TestTestManifestChainPolicy(t *testing.T) {
+func TestRecoveryLockTestManifestChainPolicy(t *testing.T) {
 	p, err := decodeParams(configuredManifest(t))
 	require.NoError(t, err)
 	p.TestValues = true

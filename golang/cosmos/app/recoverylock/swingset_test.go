@@ -17,7 +17,7 @@ func (bundleReaderFixture) GetPendingBundleInstall(ctx sdk.Context, _ uint64) *s
 	return nil
 }
 
-func TestBundlePolicyGas(t *testing.T) {
+func TestRecoveryLockBundlePolicyGas(t *testing.T) {
 	l := &Lock{bundles: bundleReaderFixture{}}
 	var ctx sdk.Context
 	ctx = ctx.WithGasMeter(storetypes.NewGasMeter(1))

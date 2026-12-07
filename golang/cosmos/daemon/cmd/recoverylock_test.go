@@ -24,7 +24,7 @@ import (
 
 // The embedded fixture lists the address whose 20 bytes all equal 1
 // and activates at height 3.
-func TestStartAppWithEmbeddedRecoveryLock(t *testing.T) {
+func TestRecoveryLockStartAppWithEmbeddedRecoveryLock(t *testing.T) {
 	if os.Getenv("AGORIC_RUN_EMBEDDED_RECOVERY_LOCK_TEST") != "1" {
 		t.Skip("requires the embedded recovery lock fixture")
 	}

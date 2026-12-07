@@ -18,6 +18,7 @@ import (
 	tmproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	dbm "github.com/cosmos/cosmos-db"
 	"github.com/cosmos/cosmos-sdk/baseapp"
+	"github.com/cosmos/cosmos-sdk/client"
 	"github.com/cosmos/cosmos-sdk/client/flags"
 	clienttx "github.com/cosmos/cosmos-sdk/client/tx"
 	"github.com/cosmos/cosmos-sdk/codec/types"
@@ -105,8 +106,7 @@ func newRecoveryFixture(t *testing.T, active bool) recoveryFixture {
 
 func (f recoveryFixture) signed(t *testing.T, msgs []sdk.Msg, explicitPayer, granter sdk.AccAddress, fee sdk.Coins, keys ...recoverySigner) sdk.Tx {
 	t.Helper()
-	config := f.app.GetTxConfig()
-	b := config.NewTxBuilder()
+	b := f.app.GetTxConfig().NewTxBuilder()
 	require.NoError(t, b.SetMsgs(msgs...))
 	b.SetGasLimit(600000)
 	b.SetFeeAmount(fee)
@@ -116,6 +116,12 @@ func (f recoveryFixture) signed(t *testing.T, msgs []sdk.Msg, explicitPayer, gra
 	if granter != nil {
 		b.SetFeeGranter(granter)
 	}
+	return f.sign(t, b, keys...)
+}
+
+func (f recoveryFixture) sign(t *testing.T, b client.TxBuilder, keys ...recoverySigner) sdk.Tx {
+	t.Helper()
+	config := f.app.GetTxConfig()
 	sigs := make([]sdksigning.SignatureV2, len(keys))
 	for i, k := range keys {
 		a := f.app.AccountKeeper.GetAccount(f.ctx, k.addr)
@@ -171,7 +177,7 @@ func (f recoveryFixture) send(to sdk.AccAddress) *banktypes.MsgSend {
 	return banktypes.NewMsgSend(f.listed.addr, to, recoveryCoins(10))
 }
 
-func TestSignedRecoveryBankAndFeePayer(t *testing.T) {
+func TestRecoveryLockSignedRecoveryBankAndFeePayer(t *testing.T) {
 	f := newRecoveryFixture(t, true)
 	for _, payer := range []recoverySigner{f.payer, f.payer2} {
 		tx := f.signed(t, []sdk.Msg{f.send(f.recovery.addr)}, payer.addr, nil, recoveryCoins(1), f.listed, payer)
@@ -219,7 +225,7 @@ func TestSignedRecoveryBankAndFeePayer(t *testing.T) {
 	}
 }
 
-func TestSignedRecoveryFeesInAcceptedDenominations(t *testing.T) {
+func TestRecoveryLockSignedRecoveryFeesInAcceptedDenominations(t *testing.T) {
 	f := newRecoveryFixture(t, true)
 	otherFee := sdk.NewInt64Coin("uist", 1)
 	funding := sdk.NewCoins(sdk.NewInt64Coin("uist", 2))
@@ -235,7 +241,7 @@ func TestSignedRecoveryFeesInAcceptedDenominations(t *testing.T) {
 	require.EqualValues(t, 9999, f.balance(f.payer.addr))
 }
 
-func TestSignedRestrictedSwingSetAndSDKMessages(t *testing.T) {
+func TestRecoveryLockSignedRestrictedSwingSetAndSDKMessages(t *testing.T) {
 	f := newRecoveryFixture(t, true)
 	listed := f.listed.addr
 	val := sdk.ValAddress(f.other.addr)
@@ -266,7 +272,7 @@ func TestSignedRestrictedSwingSetAndSDKMessages(t *testing.T) {
 	}
 }
 
-func TestSignedNestedAndFeeGrant(t *testing.T) {
+func TestRecoveryLockSignedNestedAndFeeGrant(t *testing.T) {
 	f := newRecoveryFixture(t, true)
 	inner := authz.NewMsgExec(f.other.addr, []sdk.Msg{f.send(f.recovery.addr)})
 	outer := authz.NewMsgExec(f.other.addr, []sdk.Msg{&inner})
@@ -291,7 +297,7 @@ func TestSignedNestedAndFeeGrant(t *testing.T) {
 	require.EqualValues(t, 10000, f.balance(f.listed.addr))
 }
 
-func TestSignedRecoveryAuthzRevoke(t *testing.T) {
+func TestRecoveryLockSignedRecoveryAuthzRevoke(t *testing.T) {
 	f := newRecoveryFixture(t, true)
 	authorization := authz.NewGenericAuthorization(sdk.MsgTypeURL(&stakingtypes.MsgDelegate{}))
 	require.NoError(t, f.app.AuthzKeeper.SaveGrant(f.ctx, f.other.addr, f.recovery.addr, authorization, nil))
@@ -352,7 +358,7 @@ func TestSignedRecoveryAuthzRevoke(t *testing.T) {
 	}
 }
 
-func TestInternalAuthzDispatch(t *testing.T) {
+func TestRecoveryLockInternalAuthzDispatch(t *testing.T) {
 	f := newRecoveryFixture(t, true)
 	msg := swingsettypes.NewMsgWalletAction(f.listed.addr, "{}")
 	require.NoError(t, f.app.AuthzKeeper.SaveGrant(f.ctx, f.other.addr, f.listed.addr,
@@ -371,7 +377,7 @@ func TestInternalAuthzDispatch(t *testing.T) {
 	require.Empty(t, records)
 }
 
-func TestSignedWithdrawAddressAndExecutionCheck(t *testing.T) {
+func TestRecoveryLockSignedWithdrawAddressAndExecutionCheck(t *testing.T) {
 	f := newRecoveryFixture(t, true)
 	set := func(to sdk.AccAddress) *distrtypes.MsgSetWithdrawAddress {
 		return &distrtypes.MsgSetWithdrawAddress{DelegatorAddress: f.listed.addr.String(), WithdrawAddress: to.String()}
@@ -398,7 +404,7 @@ func TestSignedWithdrawAddressAndExecutionCheck(t *testing.T) {
 	}
 }
 
-func TestUnlistedBankBehaviorAndPayouts(t *testing.T) {
+func TestRecoveryLockUnlistedBankBehaviorAndPayouts(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		name := "inactive"
 		if enabled {
@@ -423,7 +429,7 @@ func TestUnlistedBankBehaviorAndPayouts(t *testing.T) {
 	}
 }
 
-func TestSignedRecoveryStaking(t *testing.T) {
+func TestRecoveryLockSignedRecoveryStaking(t *testing.T) {
 	f := newRecoveryFixture(t, true)
 	before := f
 	before.ctx = f.ctx.WithBlockHeight(9)
@@ -465,7 +471,7 @@ func TestSignedRecoveryStaking(t *testing.T) {
 	require.Equal(t, f.listed.addr, withdrawAddress)
 }
 
-func TestRecoveryVbankCreditsAndDebits(t *testing.T) {
+func TestRecoveryLockRecoveryVbankCreditsAndDebits(t *testing.T) {
 	f := newRecoveryFixture(t, true)
 	mod := vbank.NewAppModule(f.app.VbankKeeper)
 	port := vbank.NewPortHandler(mod, f.app.VbankKeeper)
@@ -476,7 +482,7 @@ func TestRecoveryVbankCreditsAndDebits(t *testing.T) {
 	require.EqualValues(t, 10005, f.balance(f.listed.addr))
 }
 
-func TestMainnetStartupRequiresManifest(t *testing.T) {
+func TestRecoveryLockMainnetStartupRequiresManifest(t *testing.T) {
 	db := dbm.NewMemDB()
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	manifest, err := os.ReadFile("recoverylock/params.json")
@@ -489,7 +495,7 @@ func TestMainnetStartupRequiresManifest(t *testing.T) {
 
 }
 
-func TestSwingSetPendingBundleOwner(t *testing.T) {
+func TestRecoveryLockSwingSetPendingBundleOwner(t *testing.T) {
 	f := newRecoveryFixture(t, true)
 	msg := swingsettypes.NewMsgSendChunk(1, f.other.addr, 0, []byte("chunk"))
 	pending := &swingsettypes.MsgInstallBundle{Submitter: f.listed.addr, ChunkedArtifact: &swingsettypes.ChunkedArtifact{}}
@@ -506,7 +512,7 @@ func TestSwingSetPendingBundleOwner(t *testing.T) {
 	require.ErrorIs(t, f.execute(t, tx(), nil), recoverylock.ErrLocked)
 }
 
-func TestSwingSetActiveQueues(t *testing.T) {
+func TestRecoveryLockSwingSetActiveQueues(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		heights []int64
@@ -560,7 +566,7 @@ func TestSwingSetActiveQueues(t *testing.T) {
 	}
 }
 
-func TestSwingSetQueueErrorPreservesEntries(t *testing.T) {
+func TestRecoveryLockSwingSetQueueErrorPreservesEntries(t *testing.T) {
 	f := newRecoveryFixture(t, true)
 	highPriority := swingsetkeeper.StoragePathHighPriorityQueue
 	regular := swingsetkeeper.StoragePathActionQueue
@@ -583,7 +589,7 @@ func TestSwingSetQueueErrorPreservesEntries(t *testing.T) {
 	require.Equal(t, append(records, "invalid record"), got)
 }
 
-func TestSwingSetQueueStorageError(t *testing.T) {
+func TestRecoveryLockSwingSetQueueStorageError(t *testing.T) {
 	f := newRecoveryFixture(t, true)
 	queue := swingsetkeeper.StoragePathActionQueue
 	key := vstoragetypes.PathToEncodedKey(queue + ".head")
@@ -593,7 +599,7 @@ func TestSwingSetQueueStorageError(t *testing.T) {
 	require.ErrorContains(t, err, "recovery lock queue storage")
 }
 
-func TestRegisteredRecoveryMessageInventory(t *testing.T) {
+func TestRecoveryLockRegisteredRecoveryMessageInventory(t *testing.T) {
 	f := newRecoveryFixture(t, true)
 	urls := f.app.InterfaceRegistry().ListImplementations("cosmos.base.v1beta1.Msg")
 	slices.Sort(urls)

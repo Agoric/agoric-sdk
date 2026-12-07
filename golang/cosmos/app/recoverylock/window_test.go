@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestConsensusWindow(t *testing.T) {
+func TestRecoveryLockConsensusWindow(t *testing.T) {
 	l := &Lock{cfg: &config{height: 10, expiry: 200}, lastHeight: func() int64 { return 9 }}
 	var ctx sdk.Context
 	ctx = ctx.WithBlockHeight(9).WithBlockTime(time.Unix(100, 0))
