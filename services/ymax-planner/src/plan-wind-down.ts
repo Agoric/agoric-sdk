@@ -6,7 +6,11 @@
  * withdrawal takes funds from the closest sources first, and is the only flow
  * that moves funds between chains.
  *
- * See AGO-1825.
+ * No plan burns USDC on an EVM chain through CCTP v1: Circle has set the v1
+ * burn limits to zero there, so a burn would fail after earlier steps already
+ * ran. Without those links, funds on EVM chains can't reach Agoric or Noble.
+ *
+ * See AGO-1825 and AGO-1482.
  */
 import type { AssetPlaceRef } from '@aglocal/portfolio-contract/src/type-guards-steps.js';
 import type { TargetAllocation } from '@aglocal/portfolio-contract/src/type-guards.js';
@@ -31,6 +35,28 @@ type WindDownContext = PlannerContext<
   AssetPlaceRef,
   string & keyof TargetAllocation
 >;
+
+/**
+ * The network without links that burn USDC on an EVM chain through CCTP v1
+ * (`cctpToNoble`). Burns on Noble (`cctpFromNoble`) still work, and are kept so
+ * that funds on Agoric and Noble can still leave for EVM chains.
+ *
+ * Memoized, since route minimums are cached per network object.
+ */
+const withoutEvmCctpV1 = (() => {
+  const cache = new WeakMap<NetworkSpec, NetworkSpec>();
+  return (network: NetworkSpec): NetworkSpec => {
+    let filtered = cache.get(network);
+    if (!filtered) {
+      filtered = harden({
+        ...network,
+        links: network.links.filter(l => l.transfer !== 'cctpToNoble'),
+      });
+      cache.set(network, filtered);
+    }
+    return filtered;
+  };
+})();
 
 const emptyPlan = (): FundsFlowPlan => ({ flow: [], order: undefined });
 
@@ -103,7 +129,8 @@ export const planWindDownDeposit = async (
 export const planWindDownRebalance = async (
   details: WindDownContext,
 ): Promise<FundsFlowPlan> => {
-  const { brand, network, targetAllocation } = details;
+  const { brand, targetAllocation } = details;
+  const network = withoutEvmCctpV1(details.network);
   if (!targetAllocation) return emptyPlan();
 
   const weights = typedEntries(
@@ -199,7 +226,8 @@ export const planWindDownRebalance = async (
 export const planWindDownWithdraw = async (
   details: WindDownContext & { amount: NatAmount; toChain?: SupportedChain },
 ): Promise<FundsFlowPlan> => {
-  const { amount, brand, network, toChain = 'agoric' } = details;
+  const { amount, brand, toChain = 'agoric' } = details;
+  const network = withoutEvmCctpV1(details.network);
   const getAvailable = makeGetAvailable(details);
 
   /** Per chain: sources in the order to take from them, with availability. */
@@ -262,10 +290,15 @@ export const planWindDownWithdraw = async (
   unsatisfied -= takeFrom(toChain, unsatisfied);
   /** Taken from other chains beyond the need, left in the destination account. */
   let excess = 0n;
+  /** Whether funds were skipped because their chain can't reach `toChain`. */
+  let unreachable = false;
   for (const chainName of otherChains) {
     if (unsatisfied === 0n) break;
     const routeMin = getRouteMin(network, chainName, toChain);
-    if (routeMin === undefined) continue; // unreachable
+    if (routeMin === undefined) {
+      unreachable = true;
+      continue;
+    }
     const available = chainTotal(chainName);
     if (available < routeMin) continue; // too little to move
     // Move at least the route minimum, and don't leave behind less than the
@@ -280,6 +313,11 @@ export const planWindDownWithdraw = async (
 
   const withdrawalValue = amount.value - unsatisfied;
   if (withdrawalValue <= 0n) {
+    if (unreachable && toChain === 'agoric') {
+      throw new TargetBalanceError(
+        'Withdrawals to Agoric accounts have ended. Convert the portfolio to an EVM account to withdraw.',
+      );
+    }
     // Nothing can be withdrawn right now (e.g., all funds are in blocked or
     // illiquid positions, or are too small to move to the destination).
     throw new TargetBalanceError(

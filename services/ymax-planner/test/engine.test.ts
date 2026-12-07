@@ -1292,7 +1292,7 @@ test('deposits are rejected during the wind-down', testSettlement, {
 // is rejected before reaching the solver.
 test('withdrawal below every route minimum is rejected', testSettlement, {
   portfolioAccounts: {
-    Ethereum: AmountMath.make(depositBrand, 2_000_000n),
+    Base: AmountMath.make(depositBrand, 2_000_000n),
   },
   mutatePortfolioKit: kit => {
     const replacementNetwork = { ...kit.powers.network };
@@ -1305,6 +1305,7 @@ test('withdrawal below every route minimum is rejected', testSettlement, {
   flow: {
     type: 'withdraw',
     amount: AmountMath.make(depositBrand, 1_000_000n),
+    toChain: 'Arbitrum',
   },
   expectedReason: 'No funds are currently available to withdraw.',
 });
@@ -1312,7 +1313,7 @@ test('withdrawal below every route minimum is rejected', testSettlement, {
 // Try to withdraw $2 from a total of $1.
 test('excessive withdrawal is clamped', async t => {
   const kit = await fakePortfolioKit({
-    accounts: { Ethereum: AmountMath.make(depositBrand, 1_000_000n) },
+    accounts: { Base: AmountMath.make(depositBrand, 1_000_000n) },
   });
 
   const {
@@ -1332,6 +1333,7 @@ test('excessive withdrawal is clamped', async t => {
       [`flow${flowId}`]: {
         type: 'withdraw',
         amount: AmountMath.make(depositBrand, 2_000_000n),
+        toChain: 'Arbitrum',
       },
     },
   });
@@ -1347,8 +1349,8 @@ test('excessive withdrawal is clamped', async t => {
       portfolioId,
       flowId,
       [
-        { src: '@Ethereum', dest: '@agoric', amount: { value: 1000000n } },
-        { src: '@agoric', dest: '<Cash>', amount: { value: 1000000n } },
+        { src: '@Base', dest: '@Arbitrum', amount: { value: 1000000n } },
+        { src: '@Arbitrum', dest: '-Arbitrum', amount: { value: 1000000n } },
       ],
       portfolioStatus.policyVersion,
       portfolioStatus.rebalanceCount,
@@ -1391,6 +1393,23 @@ test('excessive withdrawal is clamped', async t => {
       otherBalances: { aave: makeDeposit(1_000_000n) },
     });
     const { powers, blockHeight, portfolioPath, initialPortfolioStatus } = kit;
+    // The wind-down planner doesn't route through Noble (CCTP v1), so add the
+    // direct CCTPv2 link that the production network has.
+    powers.network = harden({
+      ...powers.network,
+      links: [
+        ...powers.network.links,
+        {
+          src: '@Ethereum',
+          dest: '@Base',
+          transfer: 'cctpV2',
+          variableFeeBps: 0,
+          timeSec: 60,
+          min: 100_000n,
+          feeMode: 'evmToEvm',
+        },
+      ],
+    });
     powers.instrumentBlocks = {
       noDepositInstruments: new Set(),
       noWithdrawInstruments: new Set(noWithdrawInstruments),

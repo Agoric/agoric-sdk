@@ -325,3 +325,50 @@ test('withdraw rejects when nothing is available', async t => {
     { instanceOf: TargetBalanceError, message: /No funds/ },
   );
 });
+
+const assertNoEvmCctpV1 = (t: ExecutionContext, plan: FundsFlowPlan) => {
+  for (const { src, dest } of plan.flow as MovementDesc[]) {
+    const fromEvm = !['agoric', 'noble'].includes(chainOf(src));
+    const toCosmos = ['agoric', 'noble'].includes(chainOf(dest));
+    t.false(fromEvm && toCosmos, `${src} -> ${dest} would burn on CCTP v1`);
+  }
+};
+
+test('withdraw to Agoric rejects when all funds are on EVM chains', async t => {
+  await t.throwsAsync(
+    planWindDownWithdraw({
+      ...prodContext({ '@Avalanche': 40, Aave_Arbitrum: 100 }),
+      amount: usdc(40),
+      toChain: 'agoric',
+    }),
+    { instanceOf: TargetBalanceError, message: /Convert the portfolio/ },
+  );
+});
+
+test('withdraw to Agoric takes only from Agoric and Noble', async t => {
+  const plan = await planWindDownWithdraw({
+    ...prodContext({ '@agoric': 5, USDN: 10, Aave_Arbitrum: 100 }),
+    amount: usdc(50),
+  });
+  assertNoEvmCctpV1(t, plan);
+  t.deepEqual(netChanges(plan), {
+    '@agoric': -usdc(5).value,
+    USDN: -usdc(10).value,
+    '<Cash>': usdc(15).value,
+  });
+});
+
+test('withdraw to an EVM chain still moves funds out of Agoric and Noble', async t => {
+  const plan = await planWindDownWithdraw({
+    ...prodContext({ '@agoric': 20, USDN: 30, Aave_Base: 100 }),
+    amount: usdc(150),
+    toChain: 'Arbitrum',
+  });
+  assertNoEvmCctpV1(t, plan);
+  assertNoNewPositions(t, plan);
+  const net = netChanges(plan);
+  t.is(net['-Arbitrum'], usdc(150).value);
+  t.is(net['@agoric'], -usdc(20).value);
+  t.is(net.USDN, -usdc(30).value);
+  t.is(net.Aave_Base, -usdc(100).value);
+});
