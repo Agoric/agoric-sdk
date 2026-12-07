@@ -2,8 +2,9 @@
  * @file Gas price gate for wind-down submissions (AGO-1813).
  *
  * A wind-down step should not run while gas is elevated. The gate compares the
- * current EVM base fee with a fixed per-chain threshold: the 75th percentile of
- * the base fee over 30 days.
+ * current EVM base fee with a fixed per-chain limit: 150% of the median base
+ * fee over 30 days. (The planner's auto-claim uses the same rule by default,
+ * `AUTO_CLAIM_MAX_GAS_COST_SPIKE=1.5:P30D:p50`.)
  *
  * Only the base fee is compared. It is what spikes; tips are small and noisy,
  * and the history of tips is not available on every chain. On OP-stack chains
@@ -14,7 +15,7 @@ import { Fail } from '@endo/errors';
 import type { EvmChain } from '../pending-tx-manager.ts';
 
 /**
- * 30-day 75th percentile of the block base fee, in wei per gas unit.
+ * 30-day median of the block base fee, in wei per gas unit.
  *
  * Source: 720 evenly spaced blocks per chain over the 30 days to 2026-12-07,
  * `baseFeePerGas` from `eth_getBlockByNumber` (Alchemy).
@@ -28,15 +29,28 @@ import type { EvmChain } from '../pending-tx-manager.ts';
  * | Base      | 0.005000   | 0.005001   | 0.005104   |
  *
  * On Avalanche, Arbitrum and Base the base fee sits at its floor most of the
- * time, so p75 is about the floor, and any increase stops submissions there.
+ * time, so a percentile limit would be about the floor and stop submissions at
+ * any increase. A multiple of the median leaves headroom there.
  */
-export const BASE_FEE_P75_WEI: Readonly<Record<EvmChain, bigint>> = harden({
-  Ethereum: 252_000_000n,
+export const BASE_FEE_P50_WEI: Readonly<Record<EvmChain, bigint>> = harden({
+  Ethereum: 132_600_000n,
   Avalanche: 7_500_000_000n,
-  Arbitrum: 20_080_000n,
-  Optimism: 25_360n,
-  Base: 5_001_000n,
+  Arbitrum: 20_020_000n,
+  Optimism: 10_000n,
+  Base: 5_000_000n,
 });
+
+/** The limit, as a fraction of the 30-day median: 150%. */
+export const LIMIT_OVER_MEDIAN = harden({ numerator: 3n, denominator: 2n });
+
+export const BASE_FEE_LIMIT_WEI: Readonly<Record<EvmChain, bigint>> = harden(
+  Object.fromEntries(
+    Object.entries(BASE_FEE_P50_WEI).map(([chain, p50]) => [
+      chain,
+      (p50 * LIMIT_OVER_MEDIAN.numerator) / LIMIT_OVER_MEDIAN.denominator,
+    ]),
+  ) as Record<EvmChain, bigint>,
+);
 
 /** Blocks whose base fees are combined into the current value. */
 export const CURRENT_BASE_FEE_BLOCKS = 20;
@@ -58,7 +72,7 @@ export type GasCheck = {
 export const checkGas = (
   chain: EvmChain,
   currentWei: bigint,
-  limits: Readonly<Record<EvmChain, bigint>> = BASE_FEE_P75_WEI,
+  limits: Readonly<Record<EvmChain, bigint>> = BASE_FEE_LIMIT_WEI,
 ): GasCheck => {
   const limitWei = limits[chain];
   limitWei !== undefined || Fail`no gas limit for ${chain}`;

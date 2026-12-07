@@ -53,7 +53,7 @@ import type { EvmChain } from '../src/pending-tx-manager.ts';
 import { getEvmRpcMap } from '../src/support.ts';
 import { makeNowISO } from '../src/utils.ts';
 import {
-  BASE_FEE_P75_WEI,
+  BASE_FEE_LIMIT_WEI,
   CURRENT_BASE_FEE_BLOCKS,
   checkGas,
   formatGwei,
@@ -186,7 +186,7 @@ const providers = Object.fromEntries(
     new JsonRpcProvider(url, undefined, { staticNetwork: true }),
   ]),
 ) as Record<CaipChainId, JsonRpcProvider>;
-const evmChains = Object.keys(BASE_FEE_P75_WEI) as EvmChain[];
+const evmChains = Object.keys(BASE_FEE_LIMIT_WEI) as EvmChain[];
 const evmTokenAddresses = getPoolTokenAddresses(axelarConfig);
 const usdcTokenIds = UsdcTokenIds.mainnet as Record<string, string>;
 

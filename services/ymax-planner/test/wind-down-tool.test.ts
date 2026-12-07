@@ -43,9 +43,11 @@ const decide = (
     thresholds: DEFAULT_THRESHOLDS,
   });
 
-test('gas gate: at the limit passes, above it fails', t => {
-  t.true(checkGas('Ethereum', 252_000_000n).ok);
-  t.false(checkGas('Ethereum', 252_000_001n).ok);
+test('gas gate: 150% of the median passes, above it fails', t => {
+  t.true(checkGas('Ethereum', 198_900_000n).ok);
+  t.false(checkGas('Ethereum', 198_900_001n).ok);
+  // Floor chains get headroom: Arbitrum at 0.025 gwei is under 0.03003.
+  t.true(checkGas('Arbitrum', 25_000_000n).ok);
   t.is(medianBigint([5n, 1n, 9n, 7n]), 5n);
 });
 
@@ -62,13 +64,13 @@ test('dust: below $1, or below 10x the gas of a step', t => {
 
 test('dust is reported as dust even when gas is high', t => {
   const highGas = {
-    gas: checkGas('Arbitrum', 30_000_000n),
+    gas: checkGas('Arbitrum', 40_000_000n),
     stepGasUusd: usd(0.05),
   };
   t.like(decide(0.5, undefined, highGas), { action: 'dust' });
   t.like(decide(500, undefined, highGas), {
     action: 'deferred',
-    reason: 'gas above 30-day p75',
+    reason: 'gas above 150% of 30-day median',
   });
 });
 

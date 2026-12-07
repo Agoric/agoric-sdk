@@ -183,7 +183,11 @@ export const decidePrincipalPosition = ({
     };
   }
   if (!conditions.gas.ok) {
-    return { ...base, action: 'deferred', reason: 'gas above 30-day p75' };
+    return {
+      ...base,
+      action: 'deferred',
+      reason: 'gas above 150% of 30-day median',
+    };
   }
   if (market?.liquidityUusd === undefined) {
     return { ...base, action: 'deferred', reason: 'no liquidity data' };
