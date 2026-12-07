@@ -32,7 +32,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { SigningStargateClient } from '@cosmjs/stargate';
-import { JsonRpcProvider } from 'ethers';
+import { FetchRequest, JsonRpcProvider, Network } from 'ethers';
 
 import {
   fetchEnvNetworkConfig,
@@ -203,13 +203,24 @@ if (!alchemyApiKey) {
   console.error('ALCHEMY_API_KEY is required');
   process.exit(EXIT.error);
 }
+/** Never print the API key, wherever an error might quote it. */
+const redact = (text: string) =>
+  text.split(alchemyApiKey).join('<ALCHEMY_API_KEY>');
 const chainIds = CaipChainIds.mainnet as Record<string, CaipChainId>;
-const rpcUrls = getEvmRpcMap('mainnet', alchemyApiKey, 'https');
+// The key goes in a header, not the URL, because errors quote the URL (as
+// in YDS's alchemy-kit).
+const rpcUrls = getEvmRpcMap('mainnet', '', 'https');
 const providers = Object.fromEntries(
-  Object.entries(rpcUrls).map(([caip, url]) => [
-    caip,
-    new JsonRpcProvider(url, undefined, { staticNetwork: true }),
-  ]),
+  Object.entries(rpcUrls).map(([caip, url]) => {
+    const request = new FetchRequest(url);
+    request.setHeader('Authorization', `Bearer ${alchemyApiKey}`);
+    // A known network: no detection calls, and no retry loop on failure.
+    const network = Network.from(Number(caip.split(':')[1]));
+    return [
+      caip,
+      new JsonRpcProvider(request, network, { staticNetwork: true }),
+    ];
+  }),
 ) as Record<CaipChainId, JsonRpcProvider>;
 const evmChains = Object.keys(BASE_FEE_LIMIT_WEI) as EvmChain[];
 const evmTokenAddresses = getPoolTokenAddresses(axelarConfig);
@@ -344,8 +355,9 @@ const planAll = async () => {
     try {
       plans.push((await planPortfolio(key, markets, chains)).plan);
     } catch (err) {
-      console.warn(`⚠️ ${key}: ${err.message}`);
-      failed.push({ portfolioKey: key, error: err.message });
+      const error = redact(err.message);
+      console.warn(`⚠️ ${key}: ${error}`);
+      failed.push({ portfolioKey: key, error });
     }
   }
   if (excluded.length) {
@@ -656,7 +668,7 @@ const cmdSubmit = async (
     // Waits for the wallet's invocation result, so a rejection throws here.
     ({ tx } = await (planner as any).startWindDown(...args));
   } catch (err) {
-    inFlight.pending = `submit failed: ${err.message}`;
+    inFlight.pending = `submit failed: ${redact(err.message)}`;
     writeState(state);
     console.log(
       `❓ ${fresh.portfolioKey}.${flowKey}: ${inFlight.pending}\nThe transaction may or may not have landed; the lock stays until the flow is published or ack-failure is run.`,
@@ -736,7 +748,7 @@ const run = async (): Promise<number> => {
 run().then(
   code => process.exit(code),
   err => {
-    console.error(err);
+    console.error(redact(String(err?.stack ?? err)));
     process.exit(EXIT.error);
   },
 );
