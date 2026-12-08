@@ -117,7 +117,8 @@ const EXIT = { ok: 0, error: 1, waiting: 2, done: 3, refused: 4 } as const;
 const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
 
   report [--json]                      plan every portfolio (read-only)
-  next                                 write the next submission file
+  next [--portfolio <id>]              write the next submission file
+                                       (the smallest ready one, or <id>)
   submit <file> --confirm <digest> [--dry-run]
   status                               show the flow in flight
   ack-failure                          clear a failed or unknown submission
@@ -615,7 +616,7 @@ const cmdReport = async (json: boolean) => {
   return EXIT.ok;
 };
 
-const cmdNext = async () => {
+const cmdNext = async (only?: string) => {
   const state = readState();
   const locked = await checkLock(state);
   if (locked !== undefined) return locked;
@@ -623,8 +624,21 @@ const cmdNext = async () => {
   const { chains, plans, failed } = await planAll();
   console.log(describeChains(chains));
   // Smallest first, so that problems show up on small amounts.
+  const target = only && (/^\d+$/.test(only) ? `portfolio${only}` : only);
+  if (target) {
+    const plan = plans.find(p => p.portfolioKey === target);
+    if (!plan || !plan.ready || !plan.steps.length) {
+      console.log(
+        plan
+          ? `${describePlan(plan)}\n\n${target} has nothing to send now.`
+          : `${target} was not planned (unknown, excluded, or unreadable).`,
+      );
+      return EXIT.refused;
+    }
+  }
   const candidates = plans
     .filter(p => p.ready && p.steps.length)
+    .filter(p => !target || p.portfolioKey === target)
     .sort((a, b) =>
       a.moveUusd < b.moveUusd ? -1 : a.moveUusd > b.moveUusd ? 1 : 0,
     );
@@ -681,9 +695,10 @@ const cmdNext = async () => {
   );
   writeFileSync(file, `${stringifyCanonical(submission, 2)}\n`);
   console.log(`\n${describePlan(plan)}`);
-  console.log(
-    `\n${candidates.length - 1} more portfolio(s) ready after this one.`,
-  );
+  const othersReady = plans.filter(
+    p => p.ready && p.steps.length && p !== plan,
+  ).length;
+  console.log(`\n${othersReady} other portfolio(s) ready.`);
   console.log(`\nSubmission: ${file}\nDigest:     ${digest}`);
   console.log(
     `\nTo send it, within ${SUBMISSION_MAX_AGE_MS / 60_000} minutes:\n  ./scripts/wind-down-tool.ts submit ${file} --confirm ${digest}`,
@@ -949,6 +964,7 @@ const { positionals, values } = parseArgs({
     confirm: { type: 'string' },
     'dry-run': { type: 'boolean' },
     json: { type: 'boolean' },
+    portfolio: { type: 'string' },
   },
 });
 const [command, ...rest] = positionals;
@@ -957,7 +973,7 @@ const run = async (): Promise<number> => {
     case 'report':
       return cmdReport(!!values.json);
     case 'next':
-      return cmdNext();
+      return cmdNext(values.portfolio);
     case 'submit':
       if (rest.length !== 1) break;
       return cmdSubmit(rest[0], values.confirm, !!values['dry-run']);
