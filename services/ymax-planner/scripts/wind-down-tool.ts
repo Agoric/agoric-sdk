@@ -31,13 +31,21 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
-import { SigningStargateClient } from '@cosmjs/stargate';
+import { MsgWalletSpendAction } from '@agoric/cosmic-proto/agoric/swingset/msgs.js';
+import { TxRaw } from '@agoric/cosmic-proto/cosmos/tx/v1beta1/tx.js';
+import {
+  BroadcastTxError,
+  SigningStargateClient,
+  StargateClient,
+} from '@cosmjs/stargate';
+import { toAccAddress } from '@cosmjs/stargate/build/queryclient/utils.js';
 import { FetchRequest, JsonRpcProvider, Network } from 'ethers';
 
 import {
   fetchEnvNetworkConfig,
-  makeSigningSmartWalletKit,
+  getInvocationUpdate,
   makeSmartWalletKit,
+  makeStargateClientKit,
   reflectWalletStore,
 } from '@agoric/client-utils';
 import { AmountMath } from '@agoric/ertp';
@@ -71,6 +79,10 @@ import {
   type PortfolioPhasePlan,
   type PortfolioStatusView,
 } from '../src/wind-down-tool/principal-phase.ts';
+import {
+  signThenBroadcast,
+  TxOutcomeError,
+} from '../src/wind-down-tool/broadcast.ts';
 import {
   compareWithConfirmed,
   digestOf,
@@ -164,9 +176,11 @@ type FlowRef = {
   submittedAt: string;
   /**
    * Set while the outcome of the submission is unknown: recorded before
-   * broadcasting, and kept if sending or waiting for the result fails.
+   * signing, and kept if sending or waiting for the result fails.
    */
   pending?: string;
+  /** Whether the hash was reported to YDS for indexing. */
+  ydsPosted?: boolean;
 };
 type ToolState = {
   inFlight?: FlowRef;
@@ -244,6 +258,45 @@ const getJson = async <T>(path: string): Promise<T> => {
   const resp = await fetch(`${ydsUrl}/${path}`);
   if (!resp.ok) throw Error(`YDS ${path}: HTTP ${resp.status}`);
   return resp.json() as Promise<T>;
+};
+
+/**
+ * Report a broadcast transaction to YDS for indexing, as the planner does.
+ * Never throws: the submission goes on, and the result is recorded.
+ */
+const postYdsTransaction = async (txHash: string): Promise<boolean> => {
+  const json = {
+    txHash,
+    chain: networkConfig.chainName,
+    ymaxInstance: contract,
+  };
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const resp = await fetch(`${ydsUrl}/transactions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(env.YDS_API_KEY && { 'x-resolver-auth-key': env.YDS_API_KEY }),
+        },
+        body: JSON.stringify(json),
+      });
+      if (resp.ok) {
+        console.log(`Reported tx ${txHash} to YDS`);
+        return true;
+      }
+      console.warn(
+        `⚠️ YDS /transactions: HTTP ${resp.status} ${await resp.text()}`,
+      );
+      if (resp.status < 500) break; // not worth retrying
+    } catch (err) {
+      console.warn(`⚠️ YDS /transactions: ${err.message}`);
+    }
+    await delay(1_000 * attempt);
+  }
+  console.warn(
+    `⚠️ Could not report tx ${txHash} to YDS; report it by hand:\n  curl -X POST ${ydsUrl}/transactions -H 'Content-Type: application/json' -d '${JSON.stringify(json)}'`,
+  );
+  return false;
 };
 
 const getMarkets = async (): Promise<Record<string, InstrumentMarket>> => {
@@ -434,6 +487,12 @@ const readFlowState = async (ref: FlowRef): Promise<string | undefined> => {
   }
 };
 
+let cosmosClient: Promise<StargateClient> | undefined;
+const getCosmosTx = async (txHash: string) => {
+  cosmosClient ??= StargateClient.connect(networkConfig.rpcAddrs[0]);
+  return (await cosmosClient).getTx(txHash);
+};
+
 /** Return an exit code if a wind-down flow blocks the next one. */
 const checkLock = async (state: ToolState): Promise<number | undefined> => {
   const { inFlight } = state;
@@ -450,6 +509,28 @@ const checkLock = async (state: ToolState): Promise<number | undefined> => {
   if (flowState === 'fail') {
     console.log(`❌ ${label} FAILED. Investigate, then run ack-failure.`);
     return EXIT.refused;
+  }
+  if (flowState === undefined && inFlight.pending && inFlight.txHash) {
+    // The hash was recorded before broadcasting: look it up.
+    const tx = await getCosmosTx(inFlight.txHash).catch(() => undefined);
+    if (tx && tx.code !== 0) {
+      console.log(
+        `❌ ${label}: tx failed on chain (code ${tx.code}); no flow started. Lock released.`,
+      );
+      state.history.push({
+        ...inFlight,
+        outcome: `failed on chain: ${tx.rawLog}`,
+      });
+      delete state.inFlight;
+      writeState(state);
+      return undefined;
+    }
+    if (tx) {
+      console.log(
+        `⏳ ${label}: tx included at height ${tx.height}; check the wallet result if the flow doesn't appear. Waiting.`,
+      );
+      return EXIT.waiting;
+    }
   }
   if (flowState === undefined && inFlight.pending) {
     // The flow may still appear, or the submission may never have landed.
@@ -694,19 +775,13 @@ const cmdSubmit = async (
   const mnemonic =
     env.MNEMONIC ||
     (console.error('MNEMONIC is required to submit'), process.exit(EXIT.error));
-  const signer = await makeSigningSmartWalletKit(
-    { connectWithSigner: SigningStargateClient.connectWithSigner, walletUtils },
-    mnemonic,
-  );
-  console.log(`Signing as ${signer.address}`);
-  const walletStore = reflectWalletStore(signer, {
-    setTimeout,
-    makeNonce: makeNowISO(Date.now),
-    fee: { gas: '400000', amount: [{ denom: 'ubld', amount: '10000' }] },
+  const { address, client } = await makeStargateClientKit(mnemonic, {
+    connectWithSigner: SigningStargateClient.connectWithSigner,
+    rpcAddr: networkConfig.rpcAddrs[0],
   });
-  const planner = walletStore.get<PortfolioPlanner>('planner');
+  console.log(`Signing as ${address}`);
   const flowKey = `flow${status.flowCount + 1}` as const;
-  // Take the lock before broadcasting: if anything below fails, the flow may
+  // Take the lock before signing: if anything below fails, the flow may
   // still have started, and the next submission must not run alongside it.
   const inFlight: FlowRef = {
     portfolioKey: fresh.portfolioKey,
@@ -714,23 +789,114 @@ const cmdSubmit = async (
     phase: submission.phase,
     digest,
     submittedAt: new Date().toISOString(),
-    pending: 'broadcasting',
+    pending: 'signing',
   };
   state.inFlight = inFlight;
   writeState(state);
+  /** The lock is released: the submission can never have started a flow. */
+  const release = (outcome: string) => {
+    state.history.push({ ...inFlight, pending: undefined, outcome } as any);
+    delete state.inFlight;
+    writeState(state);
+  };
+
+  // Sign first, so that the hash is recorded and reported to YDS even if the
+  // broadcast outcome is unknown. Only a CheckTx rejection skips the report.
+  const fee = { gas: '400000', amount: [{ denom: 'ubld', amount: '10000' }] };
+  const sendBridgeAction = async (action: any) => {
+    const msg = {
+      typeUrl: MsgWalletSpendAction.typeUrl,
+      value: MsgWalletSpendAction.fromPartial({
+        owner: toAccAddress(address),
+        spendAction: JSON.stringify(
+          walletUtils.marshaller.toCapData(harden(action)),
+        ),
+      }),
+    };
+    const { txHash, tx } = await signThenBroadcast({
+      // Fetches the account's current sequence, shared with the planner.
+      sign: async () =>
+        TxRaw.encode(await client.sign(address, [msg], fee, '')).finish(),
+      broadcastSync: txBytes => client.broadcastTxSync(txBytes),
+      isCheckTxRejection: err => err instanceof BroadcastTxError,
+      getTx: async hash => {
+        const found = await client.getTx(hash);
+        return (
+          found && {
+            code: found.code,
+            height: found.height,
+            rawLog: found.rawLog,
+          }
+        );
+      },
+      onSigned: hash => {
+        inFlight.txHash = hash;
+        inFlight.pending = 'broadcasting';
+        writeState(state);
+        console.log(`Signed tx ${hash}`);
+      },
+      onBroadcast: async hash => {
+        inFlight.pending = 'awaiting inclusion';
+        inFlight.ydsPosted = await postYdsTransaction(hash);
+        writeState(state);
+      },
+      delay,
+    });
+    return { code: tx.code, height: tx.height, transactionHash: txHash };
+  };
+  // The planner service shares this wallet: only our invocation counts.
+  let invocationId: string | undefined;
+  let invocationErrorSeen = false;
+  const getLastUpdate = async () => {
+    const update: any = await walletUtils.getLastUpdate(address);
+    if (
+      update?.updated === 'invocation' &&
+      update.id === invocationId &&
+      update.error
+    ) {
+      invocationErrorSeen = true;
+    }
+    return update;
+  };
+  const walletStore = reflectWalletStore(
+    { sendBridgeAction, query: { getLastUpdate } } as any,
+    { setTimeout, makeNonce: makeNowISO(Date.now), sendOnly: true },
+  );
+  const planner = walletStore.get<PortfolioPlanner>('planner');
   let tx;
   try {
-    // Waits for the wallet's invocation result, so a rejection throws here.
-    ({ tx } = await (planner as any).startWindDown(...args));
-  } catch (err) {
-    inFlight.pending = `submit failed: ${redact(err.message)}`;
+    let id;
+    ({ id, tx } = await (planner as any).startWindDown(...args));
+    invocationId = id;
+    inFlight.pending = 'awaiting the wallet result';
     writeState(state);
+    // A published error means startWindDown threw: its checks all run before
+    // it starts a flow, so no flow exists.
+    await getInvocationUpdate(id, getLastUpdate, { setTimeout });
+  } catch (err) {
+    const message = redact(err.message);
+    if (err instanceof TxOutcomeError && err.outcome === 'never') {
+      release(`not sent: ${message}`);
+      console.log(
+        `❌ ${fresh.portfolioKey}: tx ${err.txHash} ${message}. Lock released.`,
+      );
+      return EXIT.refused;
+    }
+    if (invocationErrorSeen && tx) {
+      release(`startWindDown threw: ${message}`);
+      console.log(
+        `❌ ${fresh.portfolioKey}: startWindDown threw in tx ${tx.transactionHash}: ${message}. No flow started; lock released.`,
+      );
+      return EXIT.refused;
+    }
+    inFlight.pending = `outcome unknown: ${message}`;
+    writeState(state);
+    const hash = err instanceof TxOutcomeError ? err.txHash : inFlight.txHash;
     console.log(
-      `❓ ${fresh.portfolioKey}.${flowKey}: ${inFlight.pending}\nThe transaction may or may not have landed; the lock stays until the flow is published or ack-failure is run.`,
+      `❓ ${fresh.portfolioKey}.${flowKey}: ${inFlight.pending}\nTx ${hash ?? '(unsigned)'} may or may not have landed; the lock stays until the flow is published or ack-failure is run.`,
     );
     return EXIT.refused;
   }
-  inFlight.txHash = tx.transactionHash;
   delete inFlight.pending;
   writeState(state);
   const after = await readPortfolioStatus(fresh.portfolioKey);
