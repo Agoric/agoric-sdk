@@ -33,17 +33,12 @@ import { parseArgs } from 'node:util';
 
 import { MsgWalletSpendAction } from '@agoric/cosmic-proto/agoric/swingset/msgs.js';
 import { TxRaw } from '@agoric/cosmic-proto/cosmos/tx/v1beta1/tx.js';
-import {
-  BroadcastTxError,
-  SigningStargateClient,
-  StargateClient,
-} from '@cosmjs/stargate';
+import { BroadcastTxError, SigningStargateClient } from '@cosmjs/stargate';
 import { toAccAddress } from '@cosmjs/stargate/build/queryclient/utils.js';
 import { FetchRequest, JsonRpcProvider, Network } from 'ethers';
 
 import {
   fetchEnvNetworkConfig,
-  getInvocationUpdate,
   makeSmartWalletKit,
   makeStargateClientKit,
   reflectWalletStore,
@@ -80,8 +75,12 @@ import {
   type PortfolioStatusView,
 } from '../src/wind-down-tool/principal-phase.ts';
 import {
+  judgeActivity,
+  type ActivityLookup,
+} from '../src/wind-down-tool/activity.ts';
+import {
   signThenBroadcast,
-  TxOutcomeError,
+  TxRejectedError,
 } from '../src/wind-down-tool/broadcast.ts';
 import {
   compareWithConfirmed,
@@ -167,21 +166,20 @@ const excludedKeys = new Set(
 );
 const statePath = join(stateDir, 'state.json');
 
+/** A submission, from signing until YDS says how it ended. */
 type FlowRef = {
   portfolioKey: `portfolio${number}`;
-  flowKey: `flow${number}`;
   phase: string;
   digest: string;
-  /** Absent until the broadcast is known to have succeeded. */
-  txHash?: string;
   submittedAt: string;
-  /**
-   * Set while the outcome of the submission is unknown: recorded before
-   * signing, and kept if sending or waiting for the result fails.
-   */
-  pending?: string;
+  /** Recorded once signed, before broadcasting. */
+  txHash?: string;
   /** Whether the hash was reported to YDS for indexing. */
   ydsPosted?: boolean;
+  /** Set if the broadcast outcome was unknown at the time. */
+  broadcastError?: string;
+  /** The flow it started, as YDS reports it. */
+  flowKey?: string;
 };
 type ToolState = {
   inFlight?: FlowRef;
@@ -477,72 +475,70 @@ const planAll = async () => {
 
 // ----- flow tracking -----
 
-const readFlowState = async (ref: FlowRef): Promise<string | undefined> => {
+/** YDS's view of a submission, by its tx hash (see judgeActivity). */
+const lookUpActivity = async (ref: FlowRef): Promise<ActivityLookup> => {
   try {
-    const flow: any = await walletUtils.readPublished(
-      `${portfoliosPath}.${ref.portfolioKey}.flows.${ref.flowKey}` as any,
+    const resp = await fetch(
+      `${ydsUrl}/portfolios/${ref.portfolioKey}/activity/${ref.txHash}`,
     );
-    return flow?.state;
-  } catch {
-    return undefined;
+    return { status: resp.status, body: await resp.json().catch(() => {}) };
+  } catch (err) {
+    return { status: 0, body: { error: err.message } };
   }
 };
 
-let cosmosClient: Promise<StargateClient> | undefined;
-const getCosmosTx = async (txHash: string) => {
-  cosmosClient ??= StargateClient.connect(networkConfig.rpcAddrs[0]);
-  return (await cosmosClient).getTx(txHash);
-};
-
-/** Return an exit code if a wind-down flow blocks the next one. */
+/**
+ * Return an exit code if a wind-down submission blocks the next one. YDS
+ * says how a broadcast submission ended; nothing else is consulted.
+ */
 const checkLock = async (state: ToolState): Promise<number | undefined> => {
   const { inFlight } = state;
   if (!inFlight) return undefined;
-  const flowState = await readFlowState(inFlight);
-  const label = `${inFlight.portfolioKey}.${inFlight.flowKey} (${inFlight.phase}, tx ${inFlight.txHash ?? 'unknown'})`;
-  if (flowState === 'done') {
-    console.log(`✅ ${label} done`);
-    state.history.push({ ...inFlight, outcome: 'done' });
+  const release = (outcome: string) => {
+    state.history.push({ ...inFlight, outcome });
     delete state.inFlight;
     writeState(state);
-    return undefined;
-  }
-  if (flowState === 'fail') {
-    console.log(`❌ ${label} FAILED. Investigate, then run ack-failure.`);
-    return EXIT.refused;
-  }
-  if (flowState === undefined && inFlight.pending && inFlight.txHash) {
-    // The hash was recorded before broadcasting: look it up.
-    const tx = await getCosmosTx(inFlight.txHash).catch(() => undefined);
-    if (tx && tx.code !== 0) {
-      console.log(
-        `❌ ${label}: tx failed on chain (code ${tx.code}); no flow started. Lock released.`,
-      );
-      state.history.push({
-        ...inFlight,
-        outcome: `failed on chain: ${tx.rawLog}`,
-      });
-      delete state.inFlight;
-      writeState(state);
-      return undefined;
-    }
-    if (tx) {
-      console.log(
-        `⏳ ${label}: tx included at height ${tx.height}; check the wallet result if the flow doesn't appear. Waiting.`,
-      );
-      return EXIT.waiting;
-    }
-  }
-  if (flowState === undefined && inFlight.pending) {
-    // The flow may still appear, or the submission may never have landed.
-    // Don't guess: another submission could run concurrently with it.
+  };
+  const label = `${inFlight.portfolioKey} (${inFlight.phase}, tx ${inFlight.txHash ?? 'unsigned'})`;
+  if (!inFlight.txHash) {
+    // The tool stopped between taking the lock and recording the signed
+    // hash: nothing was broadcast by this tool.
     console.log(
-      `❓ ${label}: outcome unknown (${inFlight.pending}), and the flow is not published. Check the planner wallet's transactions; wait, or run ack-failure once sure it was not sent.`,
+      `❓ ${label}: no transaction was recorded. Check the planner wallet's transactions, then run ack-failure.`,
     );
     return EXIT.refused;
   }
-  console.log(`⏳ ${label} is ${flowState ?? 'not yet published'}; waiting.`);
-  return EXIT.waiting;
+  if (!inFlight.ydsPosted) {
+    inFlight.ydsPosted = await postYdsTransaction(inFlight.txHash);
+    writeState(state);
+  }
+  const ageMs = Date.now() - Date.parse(inFlight.submittedAt);
+  const verdict = judgeActivity(await lookUpActivity(inFlight), ageMs);
+  if ('flowKey' in verdict && verdict.flowKey && !inFlight.flowKey) {
+    inFlight.flowKey = verdict.flowKey;
+    writeState(state);
+  }
+  const flowLabel = inFlight.flowKey ? `${label} ${inFlight.flowKey}` : label;
+  switch (verdict.kind) {
+    case 'done':
+      console.log(`✅ ${flowLabel} done`);
+      release('done');
+      return undefined;
+    case 'never':
+      console.log(
+        `❌ ${flowLabel} ${verdict.reason}. No flow started; lock released.`,
+      );
+      release(verdict.reason);
+      return undefined;
+    case 'attention':
+      console.log(
+        `❌ ${flowLabel}: ${verdict.reason}. Investigate, then run ack-failure.`,
+      );
+      return EXIT.refused;
+    default:
+      console.log(`⏳ ${flowLabel}: ${verdict.reason}; waiting.`);
+      return EXIT.waiting;
+  }
 };
 
 // ----- output -----
@@ -747,7 +743,7 @@ const cmdSubmit = async (
     getMarkets(),
     getChainConditions(),
   ]);
-  const { status, plan: fresh } = await planPortfolio(
+  const { plan: fresh } = await planPortfolio(
     confirmed.portfolioKey,
     markets,
     chains,
@@ -795,29 +791,21 @@ const cmdSubmit = async (
     rpcAddr: networkConfig.rpcAddrs[0],
   });
   console.log(`Signing as ${address}`);
-  const flowKey = `flow${status.flowCount + 1}` as const;
-  // Take the lock before signing: if anything below fails, the flow may
-  // still have started, and the next submission must not run alongside it.
+  // Take the lock before signing: once broadcast, the next submission must
+  // wait until YDS says how this one ended.
   const inFlight: FlowRef = {
     portfolioKey: fresh.portfolioKey,
-    flowKey,
     phase: submission.phase,
     digest,
     submittedAt: new Date().toISOString(),
-    pending: 'signing',
   };
   state.inFlight = inFlight;
   writeState(state);
-  /** The lock is released: the submission can never have started a flow. */
-  const release = (outcome: string) => {
-    state.history.push({ ...inFlight, pending: undefined, outcome } as any);
-    delete state.inFlight;
-    writeState(state);
-  };
 
   // Sign first, so that the hash is recorded and reported to YDS even if the
   // broadcast outcome is unknown. Only a CheckTx rejection skips the report.
   const fee = { gas: '400000', amount: [{ denom: 'ubld', amount: '10000' }] };
+  let broadcastError: unknown;
   const sendBridgeAction = async (action: any) => {
     const msg = {
       typeUrl: MsgWalletSpendAction.typeUrl,
@@ -828,104 +816,58 @@ const cmdSubmit = async (
         ),
       }),
     };
-    const { txHash, tx } = await signThenBroadcast({
+    const result = await signThenBroadcast({
       // Fetches the account's current sequence, shared with the planner.
       sign: async () =>
         TxRaw.encode(await client.sign(address, [msg], fee, '')).finish(),
       broadcastSync: txBytes => client.broadcastTxSync(txBytes),
       isCheckTxRejection: err => err instanceof BroadcastTxError,
-      getTx: async hash => {
-        const found = await client.getTx(hash);
-        return (
-          found && {
-            code: found.code,
-            height: found.height,
-            rawLog: found.rawLog,
-          }
-        );
-      },
       onSigned: hash => {
         inFlight.txHash = hash;
-        inFlight.pending = 'broadcasting';
         writeState(state);
         console.log(`Signed tx ${hash}`);
       },
       onBroadcast: async hash => {
-        inFlight.pending = 'awaiting inclusion';
         inFlight.ydsPosted = await postYdsTransaction(hash);
         writeState(state);
       },
-      delay,
     });
-    return { code: tx.code, height: tx.height, transactionHash: txHash };
-  };
-  // The planner service shares this wallet: only our invocation counts.
-  let invocationId: string | undefined;
-  let invocationErrorSeen = false;
-  const getLastUpdate = async () => {
-    const update: any = await walletUtils.getLastUpdate(address);
-    if (
-      update?.updated === 'invocation' &&
-      update.id === invocationId &&
-      update.error
-    ) {
-      invocationErrorSeen = true;
-    }
-    return update;
+    ({ broadcastError } = result);
+    // Not a delivery result: YDS reports how the transaction ended.
+    return { code: 0, transactionHash: result.txHash };
   };
   const walletStore = reflectWalletStore(
-    { sendBridgeAction, query: { getLastUpdate } } as any,
+    { sendBridgeAction, query: {} } as any,
     { setTimeout, makeNonce: makeNowISO(Date.now), sendOnly: true },
   );
   const planner = walletStore.get<PortfolioPlanner>('planner');
-  let tx;
   try {
-    let id;
-    ({ id, tx } = await (planner as any).startWindDown(...args));
-    invocationId = id;
-    inFlight.pending = 'awaiting the wallet result';
-    writeState(state);
-    // A published error means startWindDown threw: its checks all run before
-    // it starts a flow, so no flow exists.
-    await getInvocationUpdate(id, getLastUpdate, {
-      setTimeout,
-      // Its default logs every retry and unrelated wallet updates.
-      log: () => {},
-    });
+    await (planner as any).startWindDown(...args);
   } catch (err) {
     const message = redact(err.message);
-    if (err instanceof TxOutcomeError && err.outcome === 'never') {
-      release(`not sent: ${message}`);
+    if (err instanceof TxRejectedError || !inFlight.txHash) {
+      // Rejected by CheckTx, or failed before anything was signed.
+      state.history.push({ ...inFlight, outcome: `not sent: ${message}` });
+      delete state.inFlight;
+      writeState(state);
       console.log(
-        `❌ ${fresh.portfolioKey}: tx ${err.txHash} ${message}. Lock released.`,
+        `❌ ${fresh.portfolioKey}: not sent: ${message}. Lock released.`,
       );
       return EXIT.refused;
     }
-    if (invocationErrorSeen && tx) {
-      release(`startWindDown threw: ${message}`);
-      console.log(
-        `❌ ${fresh.portfolioKey}: startWindDown threw in tx ${tx.transactionHash}: ${message}. No flow started; lock released.`,
-      );
-      return EXIT.refused;
-    }
-    inFlight.pending = `outcome unknown: ${message}`;
-    writeState(state);
-    const hash = err instanceof TxOutcomeError ? err.txHash : inFlight.txHash;
-    console.log(
-      `❓ ${fresh.portfolioKey}.${flowKey}: ${inFlight.pending}\nTx ${hash ?? '(unsigned)'} may or may not have landed; the lock stays until the flow is published or ack-failure is run.`,
-    );
-    return EXIT.refused;
+    throw err;
   }
-  delete inFlight.pending;
-  writeState(state);
-  const after = await readPortfolioStatus(fresh.portfolioKey);
-  if (after.flowCount !== status.flowCount + 1) {
+  if (broadcastError) {
+    inFlight.broadcastError = redact(
+      (broadcastError as Error).message ?? String(broadcastError),
+    );
+    writeState(state);
     console.log(
-      `⚠️ expected flowCount ${status.flowCount + 1}, saw ${after.flowCount}; check ${statePath}`,
+      `❓ Broadcast outcome unknown (${inFlight.broadcastError}); YDS will tell. The lock stays until it does.`,
     );
   }
   console.log(
-    `Sent ${fresh.portfolioKey}.${flowKey} in tx ${tx.transactionHash}`,
+    `Sent ${fresh.portfolioKey} in tx ${inFlight.txHash}. Follow it with status.`,
   );
   return EXIT.ok;
 };
@@ -933,7 +875,7 @@ const cmdSubmit = async (
 const cmdStatus = async () => {
   const state = readState();
   if (!state.inFlight) {
-    console.log(`No flow in flight. ${state.history.length} in history.`);
+    console.log(`No submission in flight. ${state.history.length} in history.`);
     return EXIT.ok;
   }
   return (await checkLock(state)) ?? EXIT.ok;
@@ -947,9 +889,7 @@ const cmdAckFailure = () => {
   }
   state.history.push({
     ...state.inFlight,
-    outcome: state.inFlight.pending
-      ? `cleared by ack-failure (${state.inFlight.pending})`
-      : 'cleared by ack-failure',
+    outcome: 'cleared by ack-failure',
   });
   delete state.inFlight;
   writeState(state);
