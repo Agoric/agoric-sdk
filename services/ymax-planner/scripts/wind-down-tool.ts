@@ -872,7 +872,11 @@ const cmdSubmit = async (
     writeState(state);
     // A published error means startWindDown threw: its checks all run before
     // it starts a flow, so no flow exists.
-    await getInvocationUpdate(id, getLastUpdate, { setTimeout });
+    await getInvocationUpdate(id, getLastUpdate, {
+      setTimeout,
+      // Its default logs every retry and unrelated wallet updates.
+      log: () => {},
+    });
   } catch (err) {
     const message = redact(err.message);
     if (err instanceof TxOutcomeError && err.outcome === 'never') {
