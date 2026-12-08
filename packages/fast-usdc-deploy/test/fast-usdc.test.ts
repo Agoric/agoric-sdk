@@ -33,6 +33,7 @@ import {
 import { Fail } from '@endo/errors';
 import type { ForwardInfo } from '@agoric/orchestration';
 import { configurations } from '../src/utils/deploy-config.js';
+import { OPCO_ADDRESS } from '../src/settle-opco.core.js';
 import {
   makeWalletFactoryContext,
   type WalletFactoryTestContext,
@@ -1221,3 +1222,45 @@ test.serial('update fee config', async t => {
   };
   await documentStorageSchema(t, storage, doc);
 });
+
+test.serial(
+  'settle OpCo uses the live contract and localchain bank query',
+  async t => {
+    const { buildProposal, evalProposal, bridgeUtils, readPublished } =
+      t.context;
+    const { settlementAccount } = readPublished('fastUsdc');
+    const since = bridgeUtils.getOutboundMessages(BridgeId.VLOCALCHAIN).length;
+    await evalProposal(
+      buildProposal('@aglocal/fast-usdc-deploy/src/settle-opco.build.js'),
+    );
+    const messages = bridgeUtils
+      .getOutboundMessages(BridgeId.VLOCALCHAIN)
+      .slice(since);
+    const queries = messages.filter(m => m.type === 'VLOCALCHAIN_QUERY_MANY');
+    t.like(queries, [
+      {
+        messages: [
+          {
+            '@type': '/cosmos.bank.v1beta1.QueryBalanceRequest',
+            address: settlementAccount,
+          },
+        ],
+      },
+    ]);
+    const { denom } = queries[0].messages[0];
+    // The bridge fixture returns 10 units for any queried bank denom.
+    const sends = messages.filter(m => m.type === 'VLOCALCHAIN_EXECUTE_TX');
+    t.like(sends, [
+      {
+        messages: [
+          {
+            '@type': '/cosmos.bank.v1beta1.MsgSend',
+            fromAddress: settlementAccount,
+            toAddress: OPCO_ADDRESS,
+            amount: [{ denom, amount: '10' }],
+          },
+        ],
+      },
+    ]);
+  },
+);
