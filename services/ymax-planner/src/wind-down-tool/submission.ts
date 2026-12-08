@@ -39,6 +39,8 @@ export type Submission = {
   plan: PortfolioPhasePlan;
   /** Per chain the steps touch: base fee now and the limit. */
   gas: Record<string, { currentWei: bigint; limitWei: bigint }>;
+  /** Planned with DUST_OVERRIDE_THRESHOLDS; submit plans the same way. */
+  dustOverride?: true;
 };
 
 const BIGINT_TAG = '$bigint';

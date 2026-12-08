@@ -76,6 +76,22 @@ export const DEFAULT_THRESHOLDS: WindDownThresholds = harden({
   minChainUusd: 1_000_000n,
 });
 
+/**
+ * For testing on small portfolios (`--dust-override`): act on anything above
+ * the dust epsilon, whatever the gas and the chain total. Only where one
+ * step's gas costs at most MAX_OVERRIDE_STEP_GAS_UUSD, so that the test stays
+ * cheap.
+ */
+export const DUST_OVERRIDE_THRESHOLDS: WindDownThresholds = harden({
+  ...DEFAULT_THRESHOLDS,
+  minUusd: ACCOUNT_DUST_EPSILON,
+  gasMultiple: 0n,
+  minChainUusd: 0n,
+});
+
+/** $0.05: cheap L2s pass, Ethereum does not. */
+export const MAX_OVERRIDE_STEP_GAS_UUSD = 50_000n;
+
 export type InstrumentMarket = {
   /** Available liquidity, if observed. */
   liquidityUusd?: Uusd;

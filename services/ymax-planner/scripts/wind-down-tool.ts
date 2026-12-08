@@ -73,8 +73,12 @@ import {
 } from '../src/wind-down-tool/gas-gate.ts';
 import {
   classifyPosition,
+  DEFAULT_THRESHOLDS,
+  DUST_OVERRIDE_THRESHOLDS,
   formatUsd,
+  MAX_OVERRIDE_STEP_GAS_UUSD,
   planExitPhase,
+  type WindDownThresholds,
   type ShareHolding,
   type ChainConditions,
   type InstrumentMarket,
@@ -130,9 +134,13 @@ const EXIT = { ok: 0, error: 1, waiting: 2, done: 3, refused: 4 } as const;
 const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
 
   report [--phase <p>] [--json]        plan every portfolio (read-only)
-  next [--phase <p>] [--portfolio <id>]
+  next [--phase <p>] [--portfolio <id> [--dust-override]]
                                        write the next submission file
-                                       (the smallest ready one, or <id>)
+                                       (the smallest ready one, or <id>);
+                                       --dust-override, for testing, acts
+                                       on any amount above the dust epsilon,
+                                       only on chains where a step's gas
+                                       costs at most $0.05
   submit <file> --confirm <digest> [--dry-run]
   status                               show the flow in flight
   ack-failure                          clear a failed or unknown submission
@@ -718,6 +726,7 @@ const planPortfolio = async (
   portfolioKey: `portfolio${number}`,
   markets: Record<string, InstrumentMarket>,
   chains: Record<string, ChainConditions>,
+  thresholds: WindDownThresholds = DEFAULT_THRESHOLDS,
 ) => {
   const status = await readPortfolioStatus(portfolioKey);
   const payoutChain = payoutChainOf(status.sourceAccountId);
@@ -735,6 +744,7 @@ const planPortfolio = async (
         chains,
         balances: {},
         payoutChain,
+        thresholds,
       }),
     };
   }
@@ -763,6 +773,7 @@ const planPortfolio = async (
         balances,
         payoutChain,
         lastExitAt: lastExitAt(portfolioKey),
+        thresholds,
       }),
     };
   }
@@ -777,6 +788,7 @@ const planPortfolio = async (
       usdcTokenIds,
       payoutChain,
       shareHoldings,
+      thresholds,
     }),
   };
 };
@@ -953,9 +965,27 @@ const cmdReport = async (phase: WindDownPhase, json: boolean) => {
 };
 
 /** Plan only the given portfolio: nothing else needs replanning. */
+/**
+ * Why the dust override can't be used now: a chain the steps touch where one
+ * step costs more gas than the override allows.
+ */
+const overrideGasProblems = (
+  plan: PortfolioPhasePlan,
+  chains: Record<string, ChainConditions>,
+) =>
+  [...new Set(plan.steps.map(s => s.dest.slice(1)))].flatMap(chain => {
+    const cost = chains[chain]?.stepGasUusd;
+    return cost !== undefined && cost <= MAX_OVERRIDE_STEP_GAS_UUSD
+      ? []
+      : [
+          `${chain} gas is ${cost === undefined ? 'unknown' : `${formatUsd(cost)}/step`}, above the ${formatUsd(MAX_OVERRIDE_STEP_GAS_UUSD)} the dust override allows`,
+        ];
+  });
+
 const pickTarget = async (
   phase: WindDownPhase,
   target: `portfolio${number}`,
+  dustOverride: boolean,
 ) => {
   if (excludedKeys.has(target)) {
     console.log(`${target} is excluded by ${excludeVar}.`);
@@ -968,7 +998,13 @@ const pickTarget = async (
   console.log(describeChains(chains));
   let plan: PortfolioPhasePlan;
   try {
-    ({ plan } = await planPortfolio(phase, target, markets, chains));
+    ({ plan } = await planPortfolio(
+      phase,
+      target,
+      markets,
+      chains,
+      dustOverride ? DUST_OVERRIDE_THRESHOLDS : DEFAULT_THRESHOLDS,
+    ));
   } catch (err) {
     console.log(`Could not plan ${target}: ${redact(err.message)}`);
     return EXIT.refused;
@@ -976,6 +1012,20 @@ const pickTarget = async (
   if (!plan.ready || !plan.steps.length) {
     console.log(`${describePlan(plan)}\n\n${target} has nothing to send now.`);
     return EXIT.refused;
+  }
+  if (dustOverride) {
+    const problems = overrideGasProblems(plan, chains);
+    if (problems.length) {
+      console.log(`${describePlan(plan)}\n\nRefused: ${problems.join('; ')}.`);
+      return EXIT.refused;
+    }
+    plan = harden({
+      ...plan,
+      flags: [
+        ...plan.flags,
+        'dust override: steps below the usual dust limits, for testing',
+      ],
+    });
   }
   return { plan, chains, othersReady: undefined };
 };
@@ -1024,14 +1074,22 @@ const pickSmallest = async (phase: WindDownPhase) => {
   };
 };
 
-const cmdNext = async (phase: WindDownPhase, only?: string) => {
+const cmdNext = async (
+  phase: WindDownPhase,
+  only: string | undefined,
+  dustOverride: boolean,
+) => {
+  if (dustOverride && !only) {
+    console.log('--dust-override needs --portfolio: one portfolio at a time.');
+    return EXIT.error;
+  }
   const state = readState();
   const locked = await checkLock(state);
   if (locked !== undefined) return locked;
 
   const target = only && (/^\d+$/.test(only) ? `portfolio${only}` : only);
   const picked = target
-    ? await pickTarget(phase, target as `portfolio${number}`)
+    ? await pickTarget(phase, target as `portfolio${number}`, dustOverride)
     : await pickSmallest(phase);
   if (typeof picked === 'number') return picked;
   const { plan, chains, othersReady } = picked;
@@ -1051,6 +1109,7 @@ const cmdNext = async (phase: WindDownPhase, only?: string) => {
     createdAt: new Date().toISOString(),
     plan,
     gas,
+    ...(dustOverride && { dustOverride: true as const }),
   };
   const digest = digestOf(submission);
   const dir = join(stateDir, 'submissions');
@@ -1117,8 +1176,12 @@ const cmdSubmit = async (
     confirmed.portfolioKey,
     markets,
     chains,
+    submission.dustOverride ? DUST_OVERRIDE_THRESHOLDS : DEFAULT_THRESHOLDS,
   );
-  const problems = compareWithConfirmed(confirmed, fresh);
+  const problems = [
+    ...compareWithConfirmed(confirmed, fresh),
+    ...(submission.dustOverride ? overrideGasProblems(fresh, chains) : []),
+  ];
   if (problems.length) {
     console.log(
       `Refused: ${confirmed.portfolioKey} changed since review:\n  ${problems.join('\n  ')}\nRun next again.`,
@@ -1279,6 +1342,7 @@ const { positionals, values } = parseArgs({
     'dry-run': { type: 'boolean' },
     json: { type: 'boolean' },
     portfolio: { type: 'string' },
+    'dust-override': { type: 'boolean' },
     phase: { type: 'string', default: 'exit' },
   },
 });
@@ -1295,7 +1359,7 @@ const run = async (): Promise<number> => {
     case 'report':
       return cmdReport(phase, !!values.json);
     case 'next':
-      return cmdNext(phase, values.portfolio);
+      return cmdNext(phase, values.portfolio, !!values['dust-override']);
     case 'submit':
       if (rest.length !== 1) break;
       return cmdSubmit(rest[0], values.confirm, !!values['dry-run']);

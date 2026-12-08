@@ -9,6 +9,7 @@ import {
 } from '../src/wind-down-tool/claim-phase.ts';
 import {
   BLD_PER_STEP_UBLD,
+  DUST_OVERRIDE_THRESHOLDS,
   type ChainConditions,
   type PositionDecision,
 } from '../src/wind-down-tool/exit-phase.ts';
@@ -309,5 +310,26 @@ test('compareWithConfirmed: claims must name the same tokens and owe about the s
       plan([usdcReward(5, { tokenId: WRAPPED_COMP })]),
     ),
     [/steps changed/],
+  );
+});
+
+test('the dust override claims anything above the dust epsilon, on any chain', t => {
+  const tiny = usdcReward(0.0014, {
+    tokenId: WRAPPED_COMP,
+    paysUsdc: false,
+  });
+  const offPayout = { payoutChain: 'Base' };
+  decided(t, plan([tiny], offPayout).decisions, [{ action: 'dust' }]);
+  decided(
+    t,
+    plan([tiny], { ...offPayout, thresholds: DUST_OVERRIDE_THRESHOLDS })
+      .decisions,
+    [{ action: 'claim' }],
+  );
+  decided(
+    t,
+    plan([usdcReward(0.00009)], { thresholds: DUST_OVERRIDE_THRESHOLDS })
+      .decisions,
+    [{ action: 'dust' }],
   );
 });
