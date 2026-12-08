@@ -1,0 +1,24 @@
+{
+  "name": "p:fast-usdc-settle-opco",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "packageManager": "yarn@4.17.1",
+  "agoricProposal": {
+    "type": "/agoric.swingset.CoreEvalProposal",
+    "sdk-generate": [
+      "../../fast-usdc-deploy/src/settle-opco.build.js submission"
+    ]
+  },
+  "dependencies": {
+    "@agoric/synthetic-chain": "^0.7.2"
+  },
+  "resolutions": {
+    "better-sqlite3": "~12.10.0"
+  },
+  "dependenciesMeta": {
+    "better-sqlite3": {
+      "built": true
+    }
+  }
+}
