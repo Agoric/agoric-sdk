@@ -6,6 +6,7 @@ import {
   BLD_PER_STEP_UBLD,
   DEFAULT_THRESHOLDS,
   decidePrincipalPosition,
+  exitMinimum,
   formatUsd,
   planPrincipalPhase,
   type ChainConditions,
@@ -43,6 +44,13 @@ const decide = (
     conditions,
     thresholds: DEFAULT_THRESHOLDS,
   });
+
+test('exitMinimum: observed balance less 1 bp, at least 1 uusdc', t => {
+  t.is(exitMinimum(usd(1_000)), usd(1_000) - 100_000n);
+  t.is(exitMinimum(5_000n), 4_999n);
+  t.is(exitMinimum(1n), 0n);
+  t.is(exitMinimum(0n), 0n);
+});
 
 test('formatUsd', t => {
   t.is(formatUsd(1_234_567_891n), '$1,234.56');
@@ -169,7 +177,8 @@ test('planPrincipalPhase: one rebalance flow of exits and chunks', t => {
     {
       src: 'Aave_Arbitrum',
       dest: '@Arbitrum',
-      amount: 0n,
+      // $1,234.50 less 1 bp
+      amount: usd(1_234.5) - 123_450n,
       fee: BLD_PER_STEP_UBLD,
       withdraw: { max: true },
     },

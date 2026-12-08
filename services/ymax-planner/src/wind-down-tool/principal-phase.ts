@@ -27,6 +27,17 @@ type Uusd = bigint;
 
 export const BLD_PER_STEP_UBLD = 5_000_000n;
 
+/**
+ * The minimum a full exit (`withdraw.max`) states: the observed balance, less
+ * 1 bp (at least 1 uusdc) for rounding in `balanceOf`. Principal only grows,
+ * so the onchain check (the position holds at least this before withdrawing)
+ * passes, and YDS shows about the amount moved instead of 0.
+ */
+export const exitMinimum = (observed: bigint): bigint => {
+  const slack = observed / 10_000n > 1n ? observed / 10_000n : 1n;
+  return observed > slack ? observed - slack : 0n;
+};
+
 export type WindDownThresholds = {
   /**
    * Never act on less than this, whatever the gas. Defaults to the dust
@@ -365,7 +376,7 @@ export const planPrincipalPhase = ({
       steps.push({
         src: place,
         dest,
-        amount: 0n,
+        amount: exitMinimum(balanceUusd!),
         fee: BLD_PER_STEP_UBLD,
         withdraw: { max: true },
       });
