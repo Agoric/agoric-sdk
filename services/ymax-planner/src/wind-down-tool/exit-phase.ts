@@ -129,6 +129,7 @@ export type PositionAction =
   | 'exit'
   | 'chunk'
   | 'claim'
+  | 'swap'
   | 'dust'
   | 'deferred'
   | 'report-only'
@@ -161,6 +162,11 @@ export type PlainStep = {
   withdraw?: { max: true } | { amountOfShares: bigint };
   /** A Merkl claim, selecting `merklClaims[index]` of the plan. */
   claimRewards?: { protocol: 'merkl'; index: number };
+  /**
+   * A 1inch swap, selecting `oneInchSwaps[index]` of the plan; `amount` is
+   * its `minAmountOut`.
+   */
+  swap?: { provider: '1inch'; index: number };
 };
 
 /**
@@ -174,6 +180,27 @@ export type PlainMerklClaim = {
   cumulativeAmount: bigint;
   claimedAmount: bigint;
   proofs: `0x${string}`[];
+};
+
+/**
+ * 1inch swap instructions, as `startWindDown` takes them in
+ * `observations.oneInchSwaps`: the contract derives the swap from them.
+ */
+export type PlainOneInchSwap = {
+  accountPlace: `@${string}`;
+  tokenIn: `0x${string}`;
+  tokenOut: `0x${string}`;
+  amountIn: bigint;
+  quotedAmountOut: bigint;
+  minAmountOut: bigint;
+  slippageBps: number;
+  /** seconds since the epoch */
+  expiresAt: bigint;
+  flags: bigint;
+  executor: `0x${string}`;
+  srcReceiver: `0x${string}`;
+  data: `0x${string}`;
+  calldataSuffix: `0x${string}`;
 };
 
 /**
@@ -214,6 +241,8 @@ export type PortfolioPhasePlan = {
   holdings: TypedHoldingDetail[];
   /** Evidence the claim steps select, for a `claimRewards` plan. */
   merklClaims?: PlainMerklClaim[];
+  /** Instructions the swap steps select, for a `claimRewards` plan. */
+  oneInchSwaps?: PlainOneInchSwap[];
   decisions: PositionDecision[];
   /** Value the steps move, counting exits at their observed balance. */
   moveUusd: Uusd;

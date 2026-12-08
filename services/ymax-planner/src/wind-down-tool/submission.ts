@@ -17,7 +17,7 @@ import type { PlainStep, PortfolioPhasePlan } from './exit-phase.ts';
  * claims Merkl rewards into them. Reward swaps and payouts to owners come
  * later.
  */
-export const WIND_DOWN_PHASES = ['exit', 'claim'] as const;
+export const WIND_DOWN_PHASES = ['exit', 'claim', 'swap'] as const;
 export type WindDownPhase = (typeof WIND_DOWN_PHASES)[number];
 
 export const SUBMISSION_VERSION = 1;
@@ -43,6 +43,8 @@ export type Submission = {
   dustOverride?: true;
   /** With dustOverride: the most one step's gas may cost, if not the default. */
   maxStepGasUusd?: bigint;
+  /** For swaps: the tolerance from the reference price, if not the default. */
+  maxPriceGapBps?: number;
 };
 
 const BIGINT_TAG = '$bigint';
@@ -76,16 +78,22 @@ export const digestOf = (submission: Submission): string =>
     .digest('hex')
     .slice(0, 16);
 
-const stepKind = ({ withdraw, claimRewards }: PlainStep) => {
+const stepKind = ({ withdraw, claimRewards, swap }: PlainStep) => {
   if (claimRewards) return `claim ${claimRewards.protocol}`;
+  if (swap) return `swap ${swap.provider}`;
   return !withdraw ? 'exact' : 'max' in withdraw ? 'max' : 'shares';
 };
 
 /** The token a claim step claims, so that a different one shows. */
-const claimedToken = (plan: PortfolioPhasePlan, step: PlainStep) =>
-  step.claimRewards
-    ? ` ${plan.merklClaims?.[step.claimRewards.index]?.tokenId.toLowerCase()}`
-    : '';
+const claimedToken = (plan: PortfolioPhasePlan, step: PlainStep) => {
+  if (step.claimRewards) {
+    return ` ${plan.merklClaims?.[step.claimRewards.index]?.tokenId.toLowerCase()}`;
+  }
+  if (step.swap) {
+    return ` ${plan.oneInchSwaps?.[step.swap.index]?.tokenIn.toLowerCase()}`;
+  }
+  return '';
+};
 
 /** Whether `after` is within HOLDING_DRIFT_BPS of `before`. */
 const isClose = (before: bigint, after: bigint) => {
@@ -163,6 +171,17 @@ export const compareWithConfirmed = (
     if (!isClose(owed(before), owed(after))) {
       problems.push(
         `${before.accountPlace} ${before.tokenId} claimable moved by more than ${HOLDING_DRIFT_BPS} bps: ${owed(before)} -> ${owed(after)}`,
+      );
+    }
+  }
+  // Fresh instructions are sent: same input, and a minimum output that
+  // drifted no more than the steps' amounts (checked above).
+  for (const [i, before] of (confirmed.oneInchSwaps ?? []).entries()) {
+    const after = fresh.oneInchSwaps?.[i];
+    if (!after) continue; // reported as a step change
+    if (!isClose(before.amountIn, after.amountIn)) {
+      problems.push(
+        `${before.accountPlace} ${before.tokenIn} swap input moved by more than ${HOLDING_DRIFT_BPS} bps: ${before.amountIn} -> ${after.amountIn}`,
       );
     }
   }

@@ -9,8 +9,8 @@
  *
  * Phases run across all portfolios one after the other: `exit` takes every
  * exitable position (Aave, Compound, Morpho) into the account on its own
- * chain, then `claim` claims the accounts' Merkl rewards; one flow per
- * portfolio.
+ * chain, then `claim` claims the accounts' Merkl rewards, then `swap` swaps
+ * the reward tokens to USDC through 1inch; one flow per portfolio.
  * - `next`: if no wind-down flow is running, plan the next portfolio from live
  *   data and write a submission file, with its digest and flags.
  * - `submit <file> --confirm <digest>`: plan the portfolio again, check that
@@ -24,7 +24,9 @@
  *
  * Environment (also read from `$DOTENV`, default `.env.wind-down`):
  * CONTRACT_INSTANCE (ymax0 | ymax1), ALCHEMY_API_KEY, MNEMONIC (submit only),
- * ONE_INCH_KEY (claim phase: prices reward tokens),
+ * ONE_INCH_KEY (claim phase: prices reward tokens; swap phase: quotes swaps),
+ * COINGECKO_API_KEY (swap phase, optional: reference prices; without a
+ * working key, CoinGecko's keyless API is used),
  * AGORIC_NET (default main), YDS_URL (default per instance), STATE_DIR,
  * EXCLUDE_PORTFOLIOS_YMAX0 / EXCLUDE_PORTFOLIOS_YMAX1 (comma-separated ids to
  * leave alone, except in the reward phases).
@@ -92,6 +94,18 @@ import {
   type MerklRootState,
 } from '../src/wind-down-tool/claim-phase.ts';
 import {
+  makeSwapInstructions,
+  MAX_PRICE_AGE_MS,
+  MAX_PRICE_GAP_BPS,
+  MAX_PRICE_GAP_OVERRIDE_BPS,
+  planSwapPhase,
+  swapCandidates,
+  swapKey,
+  type OneInchSwapResponse,
+  type RewardTokenBalance,
+  type SwapQuote,
+} from '../src/wind-down-tool/swap-phase.ts';
+import {
   judgeActivity,
   type ActivityLookup,
 } from '../src/wind-down-tool/activity.ts';
@@ -139,14 +153,19 @@ const EXIT = { ok: 0, error: 1, waiting: 2, done: 3, refused: 4 } as const;
 const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
 
   report [--phase <p>] [--json]        plan every portfolio (read-only)
-  next [--phase <p>] [--portfolio <id> [--dust-override [--max-step-gas <usd>]]]
+  next [--phase <p>] [--portfolio <id> [--dust-override [--max-step-gas <usd>]]
+       [--slippage-override <bps>]]
                                        write the next submission file
                                        (the smallest ready one, or <id>);
                                        --dust-override, for testing, acts
                                        on any amount above the dust epsilon,
                                        only on chains where a step's gas
                                        costs at most $0.05, or at most
-                                       --max-step-gas (up to $1)
+                                       --max-step-gas (up to $1);
+                                       --slippage-override, for testing
+                                       swaps, accepts a 1inch quote up to
+                                       <bps> below the reference price
+                                       (default 200, at most 9000)
   submit <file> --confirm <digest> [--dry-run]
   status                               show the flow in flight
   ack-failure                          clear a failed or unknown submission
@@ -155,7 +174,9 @@ Phases (--phase, for report and next; submit reads it from the file):
   exit  take every Aave, Compound and Morpho position into the account on
         its own chain, in one flow per portfolio (default)
   claim claim the Merkl rewards of every EVM account that are worth it,
-        once the distributor's root includes them`;
+        once the distributor's root includes them
+  swap  swap the reward tokens the accounts hold to USDC through 1inch,
+        within 2% of their CoinGecko price`;
 
 // ----- environment (ambient authority stays in this entrypoint) -----
 
@@ -202,7 +223,7 @@ const excludedKeys = new Set(
     }),
 );
 /** Phases that only collect rewards, so ignore the exclusions. */
-const REWARD_PHASES: readonly WindDownPhase[] = ['claim'];
+const REWARD_PHASES: readonly WindDownPhase[] = ['claim', 'swap'];
 const isExcluded = (phase: WindDownPhase, key: string) =>
   !REWARD_PHASES.includes(phase) && excludedKeys.has(key);
 const statePath = join(stateDir, 'state.json');
@@ -722,6 +743,264 @@ const getMerklEntitlements = async (
   return out;
 };
 
+// ----- reward swaps (swap phase) -----
+
+const coinGeckoKey = env.COINGECKO_API_KEY;
+/** CoinGecko asset platform ids. */
+const COINGECKO_PLATFORMS: Record<string, string> = {
+  Ethereum: 'ethereum',
+  Optimism: 'optimistic-ethereum',
+  Arbitrum: 'arbitrum-one',
+  Base: 'base',
+  Avalanche: 'avalanche',
+};
+/** The keyless API allows a few requests a minute, one token at a time. */
+const COINGECKO_SPACING_MS = 3_000;
+type CoinGeckoApi = { base: string; headers: Record<string, string> };
+const coinGeckoApis: CoinGeckoApi[] = [
+  ...(coinGeckoKey
+    ? [
+        {
+          base: 'https://pro-api.coingecko.com/api/v3',
+          headers: { 'x-cg-pro-api-key': coinGeckoKey },
+        },
+        {
+          base: 'https://api.coingecko.com/api/v3',
+          headers: { 'x-cg-demo-api-key': coinGeckoKey },
+        },
+      ]
+    : []),
+  { base: 'https://api.coingecko.com/api/v3', headers: {} },
+];
+let lastCoinGeckoAt = 0;
+const coinGeckoPrices = new Map<string, Promise<number>>();
+/**
+ * The USD price of one whole `token` on `chain`, per CoinGecko: a reference
+ * independent of 1inch. Tries each API in turn, keeping the first that works.
+ */
+const getReferencePrice = (chain: string, token: string): Promise<number> => {
+  const key = swapKey(chain, token);
+  if (!coinGeckoPrices.has(key)) {
+    const read = async () => {
+      const platform = COINGECKO_PLATFORMS[chain];
+      if (!platform) throw Error(`no CoinGecko platform for ${chain}`);
+      const path = `/simple/token_price/${platform}?contract_addresses=${token}&vs_currencies=usd&include_last_updated_at=true`;
+      for (let attempt = 1; ; attempt += 1) {
+        const wait = lastCoinGeckoAt + COINGECKO_SPACING_MS - Date.now();
+        if (wait > 0) await delay(wait);
+        lastCoinGeckoAt = Date.now();
+        const api = coinGeckoApis[0];
+        const resp = await fetch(`${api.base}${path}`, {
+          headers: { Accept: 'application/json', ...api.headers },
+        });
+        const body = (await resp.json().catch(() => ({}))) as any;
+        if (resp.ok) {
+          const entry = body[token.toLowerCase()];
+          if (typeof entry?.usd !== 'number') {
+            throw Error('CoinGecko has no price for it');
+          }
+          const age = Date.now() - entry.last_updated_at * 1000;
+          if (!(age <= MAX_PRICE_AGE_MS)) {
+            throw Error(
+              `CoinGecko price is ${Math.round(age / 60_000)} min old`,
+            );
+          }
+          return entry.usd as number;
+        }
+        // 401/403, or an error code saying the key is the wrong kind or
+        // inactive: on to the next API.
+        if (
+          (resp.status === 401 ||
+            resp.status === 403 ||
+            body?.status?.error_code === 10010 ||
+            body?.error_code === 10010) &&
+          coinGeckoApis.length > 1
+        ) {
+          coinGeckoApis.shift();
+          continue;
+        }
+        if (attempt >= 4 || resp.status !== 429) {
+          const message =
+            body?.status?.error_message ?? body?.error ?? `HTTP ${resp.status}`;
+          throw Error(`CoinGecko: ${redact(String(message)).slice(0, 200)}`);
+        }
+        await delay(15_000 * attempt);
+      }
+    };
+    coinGeckoPrices.set(key, read());
+  }
+  return coinGeckoPrices.get(key)!;
+};
+
+const ERC20_ABI = [
+  'function balanceOf(address) view returns (uint256)',
+  'function decimals() view returns (uint8)',
+  'function symbol() view returns (string)',
+];
+
+/** The value of `amount` base units at `usd` per whole token, in uusd. */
+const valueAt = (amount: bigint, decimals: number, usd: number) =>
+  (amount * BigInt(Math.round(usd * 1e12))) / 10n ** BigInt(decimals + 6);
+
+/**
+ * The reward tokens each EVM account holds: what its Merkl rewards pay out
+ * (a wrapper's underlying token), other than USDC, with balances read on
+ * chain and valued at the CoinGecko price.
+ */
+const getRewardTokenBalances = async (
+  status: Awaited<ReturnType<typeof readPortfolioStatus>>,
+): Promise<RewardTokenBalance[]> => {
+  const out: RewardTokenBalance[] = [];
+  for (const [chain, accountId] of Object.entries(status.accountIdByChain)) {
+    if (!evmChains.includes(chain as EvmChain)) continue;
+    const { accountAddress } = parseAccountId(accountId as any);
+    const chainId = Number(chainIds[chain].split(':')[1]);
+    const body = await getMerklJson<
+      { chain: { id: number }; rewards: MerklApiReward[] }[]
+    >(`/v4/users/${accountAddress}/rewards?chainId=${chainId}`);
+    const rewards = body.find(c => c.chain?.id === chainId)?.rewards ?? [];
+    const payouts = new Map<string, MerklToken>();
+    for (const r of rewards) {
+      if (BigInt(r.amount) === 0n) continue; // never entitled
+      let payout: MerklToken = r.token;
+      if (r.token.underlyingTokenId) {
+        const underlying = await getMerklToken(r.token.underlyingTokenId);
+        if (underlying.chainId === chainId) payout = underlying;
+      }
+      if (sameAddress(payout.address, usdcTokenIds[chain])) continue;
+      payouts.set(payout.address.toLowerCase(), payout);
+    }
+    for (const payout of payouts.values()) {
+      const erc20 = new Contract(
+        payout.address,
+        ERC20_ABI,
+        providers[chainIds[chain]],
+      );
+      const amount: bigint = await erc20.balanceOf(accountAddress);
+      const decimals = payout.decimals ?? Number(await erc20.decimals());
+      const t: RewardTokenBalance = {
+        chain,
+        tokenId: payout.address,
+        ...(payout.symbol && { symbol: payout.symbol }),
+        decimals,
+        amount,
+      };
+      if (amount > 0n) {
+        try {
+          const usd = await getReferencePrice(chain, payout.address);
+          t.referenceUusd = valueAt(amount, decimals, usd);
+        } catch (err) {
+          t.priceError = redact(err.message);
+        }
+      }
+      out.push(t);
+    }
+  }
+  return out;
+};
+
+const sameAddress = (a: string | undefined, b: string | undefined) =>
+  !!a && !!b && a.toLowerCase() === b.toLowerCase();
+
+const oneInchRouterOf = (chain: string) =>
+  (axelarConfig as Record<string, { contracts: Record<string, string> }>)[chain]
+    ?.contracts.oneInchRouter as `0x${string}` | undefined;
+
+/**
+ * 1inch `/swap` instructions to swap all of `token` to USDC, in the form the
+ * contract rebuilds (AGO-1747): the plain V6 `swap()` (`compatibility`),
+ * without estimation (`disableEstimate`, as the router has no allowance yet),
+ * no partial fills, paid to the account itself.
+ */
+const fetchOneInchSwap = async (
+  chain: string,
+  account: `0x${string}`,
+  token: `0x${string}`,
+  amount: bigint,
+): Promise<OneInchSwapResponse> => {
+  if (!oneInchKey) throw Error('ONE_INCH_KEY is not set');
+  const chainId = chainIds[chain].split(':')[1];
+  const query = new URLSearchParams({
+    src: token,
+    dst: usdcTokenIds[chain],
+    amount: `${amount}`,
+    from: account,
+    origin: account,
+    receiver: account,
+    slippage: `${MAX_PRICE_GAP_BPS / 100}`,
+    allowPartialFill: 'false',
+    compatibility: 'true',
+    disableEstimate: 'true',
+  });
+  const url = `${ONE_INCH_API}/${chainId}/swap?${query}`;
+  for (let attempt = 1; ; attempt += 1) {
+    const wait = lastOneInchAt + ONE_INCH_SPACING_MS - Date.now();
+    if (wait > 0) await delay(wait);
+    lastOneInchAt = Date.now();
+    const resp = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${oneInchKey}`,
+        Accept: 'application/json',
+      },
+    });
+    if (resp.ok) return (await resp.json()) as OneInchSwapResponse;
+    if (attempt >= 3 || resp.status !== 429) {
+      const body = await resp.text().catch(() => '');
+      let detail = body.slice(0, 200);
+      try {
+        detail = JSON.parse(body).description ?? detail;
+      } catch {
+        // not JSON
+      }
+      throw Error(`1inch swap: HTTP ${resp.status} ${detail}`);
+    }
+    await delay(2_000 * attempt);
+  }
+};
+
+/** Swap instructions for each token worth swapping, or why there are none. */
+const getSwapQuotes = async (
+  status: Awaited<ReturnType<typeof readPortfolioStatus>>,
+  candidates: RewardTokenBalance[],
+  maxPriceGapBps: number,
+) => {
+  const quotes: Record<string, SwapQuote> = {};
+  for (const t of candidates) {
+    const key = swapKey(t.chain, t.tokenId);
+    try {
+      const router = oneInchRouterOf(t.chain);
+      if (!router) throw Error(`no 1inch router configured on ${t.chain}`);
+      const { accountAddress } = parseAccountId(
+        status.accountIdByChain[t.chain] as any,
+      );
+      const account = accountAddress as `0x${string}`;
+      const response = await fetchOneInchSwap(
+        t.chain,
+        account,
+        t.tokenId,
+        t.amount,
+      );
+      quotes[key] = {
+        instructions: makeSwapInstructions({
+          accountPlace: `@${t.chain}`,
+          account,
+          router,
+          tokenIn: t.tokenId,
+          tokenOut: usdcTokenIds[t.chain] as `0x${string}`,
+          amountIn: t.amount,
+          referenceUusd: t.referenceUusd!,
+          maxPriceGapBps,
+          response,
+          nowS: BigInt(Math.floor(Date.now() / 1000)),
+        }),
+      };
+    } catch (err) {
+      quotes[key] = { error: redact(err.message) };
+    }
+  }
+  return quotes;
+};
+
 /** When the tool last sent an exit of the portfolio that completed. */
 const lastExitAt = (portfolioKey: string) => {
   const times = readState()
@@ -741,9 +1020,37 @@ const planPortfolio = async (
   markets: Record<string, InstrumentMarket>,
   chains: Record<string, ChainConditions>,
   thresholds: WindDownThresholds = DEFAULT_THRESHOLDS,
+  maxPriceGapBps: number = MAX_PRICE_GAP_BPS,
 ) => {
   const status = await readPortfolioStatus(portfolioKey);
   const payoutChain = payoutChainOf(status.sourceAccountId);
+  if (phase === 'swap') {
+    const tokens = await getRewardTokenBalances(status);
+    const held = tokens.some(t => t.amount > 0n);
+    const balances = held ? { ...(await getPrincipalBalances(status)) } : {};
+    if (held) {
+      for (const [place, { valueUusd }] of Object.entries(
+        await getShareHoldings(status),
+      )) {
+        balances[place] = valueUusd;
+      }
+    }
+    const args = {
+      portfolioKey,
+      status,
+      tokens,
+      chains,
+      balances,
+      payoutChain,
+      thresholds,
+    };
+    const quotes = await getSwapQuotes(
+      status,
+      swapCandidates(args),
+      maxPriceGapBps,
+    );
+    return { status, plan: planSwapPhase({ ...args, quotes }) };
+  }
   const entitlements =
     phase === 'claim' ? await getMerklEntitlements(status) : [];
   if (phase === 'claim' && !entitlements.length) {
@@ -911,7 +1218,7 @@ const checkLock = async (state: ToolState): Promise<number | undefined> => {
 
 const describePlan = (plan: PortfolioPhasePlan) => {
   const lines = [
-    `${plan.portfolioKey}: ${plan.type === 'claimRewards' ? 'claim' : 'move'} ${formatUsd(plan.moveUusd)} in ${plan.steps.length} step(s)${plan.ready ? '' : ' (busy)'}; paid on ${plan.payoutChain ?? 'no EVM chain'}`,
+    `${plan.portfolioKey}: ${plan.oneInchSwaps ? 'swap' : plan.type === 'claimRewards' ? 'claim' : 'move'} ${formatUsd(plan.moveUusd)} in ${plan.steps.length} step(s)${plan.ready ? '' : ' (busy)'}; paid on ${plan.payoutChain ?? 'no EVM chain'}`,
   ];
   for (const d of plan.decisions) {
     if (d.action === 'empty' || d.balanceUusd === 0n) continue;
@@ -1012,6 +1319,7 @@ const pickTarget = async (
   target: `portfolio${number}`,
   dustOverride: boolean,
   maxStepGasUusd?: bigint,
+  maxPriceGapBps?: number,
 ) => {
   if (isExcluded(phase, target)) {
     console.log(`${target} is excluded by ${excludeVar}.`);
@@ -1030,6 +1338,7 @@ const pickTarget = async (
       markets,
       chains,
       dustOverride ? DUST_OVERRIDE_THRESHOLDS : DEFAULT_THRESHOLDS,
+      maxPriceGapBps,
     ));
   } catch (err) {
     console.log(`Could not plan ${target}: ${redact(err.message)}`);
@@ -1050,6 +1359,15 @@ const pickTarget = async (
       flags: [
         ...plan.flags,
         'dust override: steps below the usual dust limits, for testing',
+      ],
+    });
+  }
+  if (maxPriceGapBps !== undefined) {
+    plan = harden({
+      ...plan,
+      flags: [
+        ...plan.flags,
+        `slippage override: swaps accept quotes up to ${maxPriceGapBps} bps below the reference price, for testing`,
       ],
     });
   }
@@ -1080,6 +1398,7 @@ const pickSmallest = async (phase: WindDownPhase) => {
           d.action === 'exit' ||
           d.action === 'chunk' ||
           d.action === 'claim' ||
+          d.action === 'swap' ||
           d.action === 'deferred',
       ),
     );
@@ -1105,10 +1424,31 @@ const cmdNext = async (
   only: string | undefined,
   dustOverride: boolean,
   maxStepGas: string | undefined,
+  slippageOverride: string | undefined,
 ) => {
   if (dustOverride && !only) {
     console.log('--dust-override needs --portfolio: one portfolio at a time.');
     return EXIT.error;
+  }
+  let maxPriceGapBps: number | undefined;
+  if (slippageOverride !== undefined) {
+    if (phase !== 'swap' || !only) {
+      console.log(
+        '--slippage-override applies to the swap phase, with --portfolio.',
+      );
+      return EXIT.error;
+    }
+    maxPriceGapBps = Number(slippageOverride);
+    if (
+      !/^\d+$/.test(slippageOverride) ||
+      maxPriceGapBps < MAX_PRICE_GAP_BPS ||
+      maxPriceGapBps > MAX_PRICE_GAP_OVERRIDE_BPS
+    ) {
+      console.log(
+        `--slippage-override must be whole bps from ${MAX_PRICE_GAP_BPS} to ${MAX_PRICE_GAP_OVERRIDE_BPS}.`,
+      );
+      return EXIT.error;
+    }
   }
   let maxStepGasUusd: bigint | undefined;
   if (maxStepGas !== undefined) {
@@ -1135,6 +1475,7 @@ const cmdNext = async (
         target as `portfolio${number}`,
         dustOverride,
         maxStepGasUusd,
+        maxPriceGapBps,
       )
     : await pickSmallest(phase);
   if (typeof picked === 'number') return picked;
@@ -1157,6 +1498,7 @@ const cmdNext = async (
     gas,
     ...(dustOverride && { dustOverride: true as const }),
     ...(maxStepGasUusd !== undefined && { maxStepGasUusd }),
+    ...(maxPriceGapBps !== undefined && { maxPriceGapBps }),
   };
   const digest = digestOf(submission);
   const dir = join(stateDir, 'submissions');
@@ -1224,11 +1566,22 @@ const cmdSubmit = async (
     markets,
     chains,
     submission.dustOverride ? DUST_OVERRIDE_THRESHOLDS : DEFAULT_THRESHOLDS,
+    submission.maxPriceGapBps,
   );
   const problems = [
     ...compareWithConfirmed(confirmed, fresh),
     ...(submission.dustOverride
       ? overrideGasProblems(fresh, chains, submission.maxStepGasUusd)
+      : []),
+    ...(submission.maxPriceGapBps !== undefined &&
+    !(
+      Number.isSafeInteger(submission.maxPriceGapBps) &&
+      submission.maxPriceGapBps >= MAX_PRICE_GAP_BPS &&
+      submission.maxPriceGapBps <= MAX_PRICE_GAP_OVERRIDE_BPS
+    )
+      ? [
+          `the slippage override is outside ${MAX_PRICE_GAP_BPS}-${MAX_PRICE_GAP_OVERRIDE_BPS} bps`,
+        ]
       : []),
     ...((submission.maxStepGasUusd ?? 0n) > MAX_OVERRIDE_STEP_GAS_CEILING_UUSD
       ? [
@@ -1258,6 +1611,8 @@ const cmdSubmit = async (
     holdings: fresh.holdings,
     // The claim steps select these by index.
     ...(fresh.merklClaims && { merklClaims: fresh.merklClaims }),
+    // The swap steps select these by index.
+    ...(fresh.oneInchSwaps && { oneInchSwaps: fresh.oneInchSwaps }),
   };
   // Independent exits run in parallel (see PortfolioPhasePlan.order).
   const plan = fresh.order ? { flow: steps, order: fresh.order } : steps;
@@ -1405,6 +1760,7 @@ const { positionals, values } = parseArgs({
     portfolio: { type: 'string' },
     'dust-override': { type: 'boolean' },
     'max-step-gas': { type: 'string' },
+    'slippage-override': { type: 'string' },
     phase: { type: 'string', default: 'exit' },
   },
 });
@@ -1426,6 +1782,7 @@ const run = async (): Promise<number> => {
         values.portfolio,
         !!values['dust-override'],
         values['max-step-gas'],
+        values['slippage-override'],
       );
     case 'submit':
       if (rest.length !== 1) break;
