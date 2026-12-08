@@ -27,7 +27,7 @@
  * ONE_INCH_KEY (claim phase: prices reward tokens),
  * AGORIC_NET (default main), YDS_URL (default per instance), STATE_DIR,
  * EXCLUDE_PORTFOLIOS_YMAX0 / EXCLUDE_PORTFOLIOS_YMAX1 (comma-separated ids to
- * leave alone).
+ * leave alone, except in the reward phases).
  */
 import '@endo/init/pre-remoting.js';
 import '../src/shims.cjs';
@@ -77,6 +77,7 @@ import {
   DUST_OVERRIDE_THRESHOLDS,
   formatUsd,
   MAX_OVERRIDE_STEP_GAS_UUSD,
+  MAX_OVERRIDE_STEP_GAS_CEILING_UUSD,
   planExitPhase,
   type WindDownThresholds,
   type ShareHolding,
@@ -129,18 +130,23 @@ const L1_FEE_TX_BYTES = 2_000n;
 /** `getL1FeeUpperBound(uint256)` */
 const GET_L1_FEE_UPPER_BOUND = '0xf1c7a58b';
 
+/** Agoric tx gas: at least what the planner uses, at its price. */
+const MIN_AGORIC_GAS = 400_000;
+const UBLD_PER_GAS = 0.025;
+
 const EXIT = { ok: 0, error: 1, waiting: 2, done: 3, refused: 4 } as const;
 
 const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
 
   report [--phase <p>] [--json]        plan every portfolio (read-only)
-  next [--phase <p>] [--portfolio <id> [--dust-override]]
+  next [--phase <p>] [--portfolio <id> [--dust-override [--max-step-gas <usd>]]]
                                        write the next submission file
                                        (the smallest ready one, or <id>);
                                        --dust-override, for testing, acts
                                        on any amount above the dust epsilon,
                                        only on chains where a step's gas
-                                       costs at most $0.05
+                                       costs at most $0.05, or at most
+                                       --max-step-gas (up to $1)
   submit <file> --confirm <digest> [--dry-run]
   status                               show the flow in flight
   ack-failure                          clear a failed or unknown submission
@@ -176,7 +182,11 @@ const ydsUrl = (
 ).replace(/\/*$/, '');
 const stateDir = env.STATE_DIR || join('wind-down-state', contract);
 
-/** Portfolios never planned or sent, per contract, e.g. `83,109,119`. */
+/**
+ * Portfolios whose positions and funds are left alone, per contract, e.g.
+ * `83,109,119`. Reward phases still act on them: claiming only adds to the
+ * account.
+ */
 const excludeVar = `EXCLUDE_PORTFOLIOS_${contract.toUpperCase()}`;
 const excludedKeys = new Set(
   (env[excludeVar] ?? '')
@@ -191,6 +201,10 @@ const excludedKeys = new Set(
       return s.startsWith('portfolio') ? s : `portfolio${s}`;
     }),
 );
+/** Phases that only collect rewards, so ignore the exclusions. */
+const REWARD_PHASES: readonly WindDownPhase[] = ['claim'];
+const isExcluded = (phase: WindDownPhase, key: string) =>
+  !REWARD_PHASES.includes(phase) && excludedKeys.has(key);
 const statePath = join(stateDir, 'state.json');
 
 /** A submission, from signing until YDS says how it ended. */
@@ -803,7 +817,7 @@ const planAll = async (phase: WindDownPhase) => {
   const excluded: string[] = [];
   const failed: { portfolioKey: string; error: string }[] = [];
   for (const key of keys) {
-    if (excludedKeys.has(key)) {
+    if (isExcluded(phase, key)) {
       excluded.push(key);
       continue;
     }
@@ -972,22 +986,34 @@ const cmdReport = async (phase: WindDownPhase, json: boolean) => {
 const overrideGasProblems = (
   plan: PortfolioPhasePlan,
   chains: Record<string, ChainConditions>,
+  maxStepGasUusd = MAX_OVERRIDE_STEP_GAS_UUSD,
 ) =>
   [...new Set(plan.steps.map(s => s.dest.slice(1)))].flatMap(chain => {
     const cost = chains[chain]?.stepGasUusd;
-    return cost !== undefined && cost <= MAX_OVERRIDE_STEP_GAS_UUSD
+    return cost !== undefined && cost <= maxStepGasUusd
       ? []
       : [
-          `${chain} gas is ${cost === undefined ? 'unknown' : `${formatUsd(cost)}/step`}, above the ${formatUsd(MAX_OVERRIDE_STEP_GAS_UUSD)} the dust override allows`,
+          `${chain} gas is ${cost === undefined ? 'unknown' : `${formatUsd(cost)}/step`}, above the ${formatUsd(maxStepGasUusd)} the dust override allows`,
         ];
   });
+
+/** `--max-step-gas` in dollars, as uusd; undefined if not a valid amount. */
+const parseMaxStepGas = (usd: string) => {
+  if (!/^\d+(\.\d{1,6})?$/.test(usd)) return undefined;
+  const [whole, frac = ''] = usd.split('.');
+  const uusd = BigInt(whole) * 1_000_000n + BigInt(frac.padEnd(6, '0'));
+  return uusd > 0n && uusd <= MAX_OVERRIDE_STEP_GAS_CEILING_UUSD
+    ? uusd
+    : undefined;
+};
 
 const pickTarget = async (
   phase: WindDownPhase,
   target: `portfolio${number}`,
   dustOverride: boolean,
+  maxStepGasUusd?: bigint,
 ) => {
-  if (excludedKeys.has(target)) {
+  if (isExcluded(phase, target)) {
     console.log(`${target} is excluded by ${excludeVar}.`);
     return EXIT.refused;
   }
@@ -1014,7 +1040,7 @@ const pickTarget = async (
     return EXIT.refused;
   }
   if (dustOverride) {
-    const problems = overrideGasProblems(plan, chains);
+    const problems = overrideGasProblems(plan, chains, maxStepGasUusd);
     if (problems.length) {
       console.log(`${describePlan(plan)}\n\nRefused: ${problems.join('; ')}.`);
       return EXIT.refused;
@@ -1078,10 +1104,25 @@ const cmdNext = async (
   phase: WindDownPhase,
   only: string | undefined,
   dustOverride: boolean,
+  maxStepGas: string | undefined,
 ) => {
   if (dustOverride && !only) {
     console.log('--dust-override needs --portfolio: one portfolio at a time.');
     return EXIT.error;
+  }
+  let maxStepGasUusd: bigint | undefined;
+  if (maxStepGas !== undefined) {
+    if (!dustOverride) {
+      console.log('--max-step-gas only applies with --dust-override.');
+      return EXIT.error;
+    }
+    maxStepGasUusd = parseMaxStepGas(maxStepGas);
+    if (maxStepGasUusd === undefined) {
+      console.log(
+        `--max-step-gas must be a dollar amount above 0 and at most ${formatUsd(MAX_OVERRIDE_STEP_GAS_CEILING_UUSD)}.`,
+      );
+      return EXIT.error;
+    }
   }
   const state = readState();
   const locked = await checkLock(state);
@@ -1089,7 +1130,12 @@ const cmdNext = async (
 
   const target = only && (/^\d+$/.test(only) ? `portfolio${only}` : only);
   const picked = target
-    ? await pickTarget(phase, target as `portfolio${number}`, dustOverride)
+    ? await pickTarget(
+        phase,
+        target as `portfolio${number}`,
+        dustOverride,
+        maxStepGasUusd,
+      )
     : await pickSmallest(phase);
   if (typeof picked === 'number') return picked;
   const { plan, chains, othersReady } = picked;
@@ -1110,6 +1156,7 @@ const cmdNext = async (
     plan,
     gas,
     ...(dustOverride && { dustOverride: true as const }),
+    ...(maxStepGasUusd !== undefined && { maxStepGasUusd }),
   };
   const digest = digestOf(submission);
   const dir = join(stateDir, 'submissions');
@@ -1161,7 +1208,7 @@ const cmdSubmit = async (
   if (locked !== undefined) return locked;
 
   const confirmed = submission.plan;
-  if (excludedKeys.has(confirmed.portfolioKey)) {
+  if (isExcluded(submission.phase, confirmed.portfolioKey)) {
     console.log(
       `Refused: ${confirmed.portfolioKey} is excluded by ${excludeVar}.`,
     );
@@ -1180,7 +1227,14 @@ const cmdSubmit = async (
   );
   const problems = [
     ...compareWithConfirmed(confirmed, fresh),
-    ...(submission.dustOverride ? overrideGasProblems(fresh, chains) : []),
+    ...(submission.dustOverride
+      ? overrideGasProblems(fresh, chains, submission.maxStepGasUusd)
+      : []),
+    ...((submission.maxStepGasUusd ?? 0n) > MAX_OVERRIDE_STEP_GAS_CEILING_UUSD
+      ? [
+          `the step gas limit is above ${formatUsd(MAX_OVERRIDE_STEP_GAS_CEILING_UUSD)}`,
+        ]
+      : []),
   ];
   if (problems.length) {
     console.log(
@@ -1241,7 +1295,6 @@ const cmdSubmit = async (
 
   // Sign first, so that the hash is recorded and reported to YDS even if the
   // broadcast outcome is unknown. Only a CheckTx rejection skips the report.
-  const fee = { gas: '400000', amount: [{ denom: 'ubld', amount: '10000' }] };
   let broadcastError: unknown;
   const sendBridgeAction = async (action: any) => {
     const msg = {
@@ -1252,6 +1305,14 @@ const cmdSubmit = async (
           walletUtils.marshaller.toCapData(harden(action)),
         ),
       }),
+    };
+    // Claims carry Merkle proofs, which can take the tx past the usual
+    // 400_000 gas: size it from a simulation, at the same price.
+    const simulated = await client.simulate(address, [msg], '');
+    const gas = Math.max(MIN_AGORIC_GAS, Math.ceil(simulated * 1.5));
+    const fee = {
+      gas: `${gas}`,
+      amount: [{ denom: 'ubld', amount: `${Math.ceil(gas * UBLD_PER_GAS)}` }],
     };
     const result = await signThenBroadcast({
       // Fetches the account's current sequence, shared with the planner.
@@ -1343,6 +1404,7 @@ const { positionals, values } = parseArgs({
     json: { type: 'boolean' },
     portfolio: { type: 'string' },
     'dust-override': { type: 'boolean' },
+    'max-step-gas': { type: 'string' },
     phase: { type: 'string', default: 'exit' },
   },
 });
@@ -1359,7 +1421,12 @@ const run = async (): Promise<number> => {
     case 'report':
       return cmdReport(phase, !!values.json);
     case 'next':
-      return cmdNext(phase, values.portfolio, !!values['dust-override']);
+      return cmdNext(
+        phase,
+        values.portfolio,
+        !!values['dust-override'],
+        values['max-step-gas'],
+      );
     case 'submit':
       if (rest.length !== 1) break;
       return cmdSubmit(rest[0], values.confirm, !!values['dry-run']);

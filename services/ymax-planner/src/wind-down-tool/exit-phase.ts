@@ -92,6 +92,12 @@ export const DUST_OVERRIDE_THRESHOLDS: WindDownThresholds = harden({
 /** $0.05: cheap L2s pass, Ethereum does not. */
 export const MAX_OVERRIDE_STEP_GAS_UUSD = 50_000n;
 
+/**
+ * The most `--max-step-gas` can raise MAX_OVERRIDE_STEP_GAS_UUSD to, for a
+ * test on Ethereum. The base fee gate still applies on top.
+ */
+export const MAX_OVERRIDE_STEP_GAS_CEILING_UUSD = 1_000_000n;
+
 export type InstrumentMarket = {
   /** Available liquidity, if observed. */
   liquidityUusd?: Uusd;

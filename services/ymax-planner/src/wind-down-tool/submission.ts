@@ -41,6 +41,8 @@ export type Submission = {
   gas: Record<string, { currentWei: bigint; limitWei: bigint }>;
   /** Planned with DUST_OVERRIDE_THRESHOLDS; submit plans the same way. */
   dustOverride?: true;
+  /** With dustOverride: the most one step's gas may cost, if not the default. */
+  maxStepGasUusd?: bigint;
 };
 
 const BIGINT_TAG = '$bigint';
