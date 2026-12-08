@@ -612,29 +612,38 @@ const cmdReport = async (json: boolean) => {
   return EXIT.ok;
 };
 
-const cmdNext = async (only?: string) => {
-  const state = readState();
-  const locked = await checkLock(state);
-  if (locked !== undefined) return locked;
+/** Plan only the given portfolio: nothing else needs replanning. */
+const pickTarget = async (target: `portfolio${number}`) => {
+  if (excludedKeys.has(target)) {
+    console.log(`${target} is excluded by ${excludeVar}.`);
+    return EXIT.refused;
+  }
+  const [markets, chains] = await Promise.all([
+    getMarkets(),
+    getChainConditions(),
+  ]);
+  console.log(describeChains(chains));
+  let plan: PortfolioPhasePlan;
+  try {
+    ({ plan } = await planPortfolio(target, markets, chains));
+  } catch (err) {
+    console.log(`Could not plan ${target}: ${redact(err.message)}`);
+    return EXIT.refused;
+  }
+  if (!plan.ready || !plan.steps.length) {
+    console.log(`${describePlan(plan)}\n\n${target} has nothing to send now.`);
+    return EXIT.refused;
+  }
+  return { plan, chains, othersReady: undefined };
+};
 
+/** Plan every portfolio and pick the smallest ready one. */
+const pickSmallest = async () => {
   const { chains, plans, failed } = await planAll();
   console.log(describeChains(chains));
   // Smallest first, so that problems show up on small amounts.
-  const target = only && (/^\d+$/.test(only) ? `portfolio${only}` : only);
-  if (target) {
-    const plan = plans.find(p => p.portfolioKey === target);
-    if (!plan || !plan.ready || !plan.steps.length) {
-      console.log(
-        plan
-          ? `${describePlan(plan)}\n\n${target} has nothing to send now.`
-          : `${target} was not planned (unknown, excluded, or unreadable).`,
-      );
-      return EXIT.refused;
-    }
-  }
   const candidates = plans
     .filter(p => p.ready && p.steps.length)
-    .filter(p => !target || p.portfolioKey === target)
     .sort((a, b) =>
       a.moveUusd < b.moveUusd ? -1 : a.moveUusd > b.moveUusd ? 1 : 0,
     );
@@ -664,7 +673,24 @@ const cmdNext = async (only?: string) => {
     console.log('Phase complete: no principal positions left to exit.');
     return EXIT.done;
   }
-  const plan = candidates[0];
+  return {
+    plan: candidates[0],
+    chains,
+    othersReady: candidates.length - 1,
+  };
+};
+
+const cmdNext = async (only?: string) => {
+  const state = readState();
+  const locked = await checkLock(state);
+  if (locked !== undefined) return locked;
+
+  const target = only && (/^\d+$/.test(only) ? `portfolio${only}` : only);
+  const picked = target
+    ? await pickTarget(target as `portfolio${number}`)
+    : await pickSmallest();
+  if (typeof picked === 'number') return picked;
+  const { plan, chains, othersReady } = picked;
   const gas = Object.fromEntries(
     [...new Set(plan.steps.map(s => s.dest.slice(1)))].map(chain => [
       chain,
@@ -691,10 +717,9 @@ const cmdNext = async (only?: string) => {
   );
   writeFileSync(file, `${stringifyCanonical(submission, 2)}\n`);
   console.log(`\n${describePlan(plan)}`);
-  const othersReady = plans.filter(
-    p => p.ready && p.steps.length && p !== plan,
-  ).length;
-  console.log(`\n${othersReady} other portfolio(s) ready.`);
+  if (othersReady !== undefined) {
+    console.log(`\n${othersReady} other portfolio(s) ready.`);
+  }
   console.log(`\nSubmission: ${file}\nDigest:     ${digest}`);
   console.log(
     `\nTo send it, within ${SUBMISSION_MAX_AGE_MS / 60_000} minutes:\n  ./scripts/wind-down-tool.ts submit ${file} --confirm ${digest}`,
