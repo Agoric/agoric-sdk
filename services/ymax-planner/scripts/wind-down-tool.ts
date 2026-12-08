@@ -6,6 +6,10 @@
  * Commands (see `usage` below):
  *
  * - `report`: plan the phase for every portfolio, read-only, and write it out.
+ *
+ * Phases run across all portfolios one after the other. So far there is one,
+ * `exit`: take every exitable position (Aave, Compound, Morpho) into the
+ * account on its own chain, in one flow per portfolio.
  * - `next`: if no wind-down flow is running, plan the next portfolio from live
  *   data and write a submission file, with its digest and flags.
  * - `submit <file> --confirm <digest>`: plan the portfolio again, check that
@@ -35,7 +39,7 @@ import { MsgWalletSpendAction } from '@agoric/cosmic-proto/agoric/swingset/msgs.
 import { TxRaw } from '@agoric/cosmic-proto/cosmos/tx/v1beta1/tx.js';
 import { BroadcastTxError, SigningStargateClient } from '@cosmjs/stargate';
 import { toAccAddress } from '@cosmjs/stargate/build/queryclient/utils.js';
-import { FetchRequest, JsonRpcProvider, Network } from 'ethers';
+import { Contract, FetchRequest, JsonRpcProvider, Network } from 'ethers';
 
 import {
   fetchEnvNetworkConfig,
@@ -68,12 +72,13 @@ import {
 import {
   classifyPosition,
   formatUsd,
-  planPrincipalPhase,
+  planExitPhase,
+  type ShareHolding,
   type ChainConditions,
   type InstrumentMarket,
   type PortfolioPhasePlan,
   type PortfolioStatusView,
-} from '../src/wind-down-tool/principal-phase.ts';
+} from '../src/wind-down-tool/exit-phase.ts';
 import {
   judgeActivity,
   type ActivityLookup,
@@ -89,6 +94,8 @@ import {
   stringifyCanonical,
   SUBMISSION_MAX_AGE_MS,
   SUBMISSION_VERSION,
+  WIND_DOWN_PHASES,
+  type WindDownPhase,
   type Submission,
 } from '../src/wind-down-tool/submission.ts';
 
@@ -115,14 +122,17 @@ const EXIT = { ok: 0, error: 1, waiting: 2, done: 3, refused: 4 } as const;
 
 const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
 
-  report [--json]                      plan every portfolio (read-only)
-  next [--portfolio <id>]              write the next submission file
+  report [--phase <p>] [--json]        plan every portfolio (read-only)
+  next [--phase <p>] [--portfolio <id>]
+                                       write the next submission file
                                        (the smallest ready one, or <id>)
   submit <file> --confirm <digest> [--dry-run]
   status                               show the flow in flight
   ack-failure                          clear a failed or unknown submission
 
-Phase: only "principal" (Aave and Compound exits) so far.`;
+Phases (--phase, for report and next; submit reads it from the file):
+  exit  take every Aave, Compound and Morpho position into the account on
+        its own chain, in one flow per portfolio (default)`;
 
 // ----- environment (ambient authority stays in this entrypoint) -----
 
@@ -424,16 +434,57 @@ const payoutChainOf = (sourceAccountId: string | undefined) => {
   return entry?.[0];
 };
 
+const ERC4626_SHARES_ABI = [
+  'function balanceOf(address owner) view returns (uint256)',
+  'function previewRedeem(uint256 shares) view returns (uint256)',
+];
+
+/**
+ * The portfolio's Morpho vault shares, read on chain, with what redeeming
+ * them would pay now. Unreadable positions are left out (and deferred).
+ */
+const getShareHoldings = async (
+  status: Awaited<ReturnType<typeof readPortfolioStatus>>,
+): Promise<Record<string, ShareHolding>> => {
+  const entries = await Promise.all(
+    status.positionKeys.map(async place => {
+      const kind = classifyPosition(place);
+      if (kind?.exit !== 'shares') return undefined;
+      const accountId = status.accountIdByChain[kind.chain];
+      const vault = evmTokenAddresses[place as keyof typeof evmTokenAddresses];
+      const provider = providers[chainIds[kind.chain]];
+      if (!accountId || !vault || !provider) return undefined;
+      const { accountAddress } = parseAccountId(accountId as any);
+      try {
+        const vaultContract = new Contract(vault, ERC4626_SHARES_ABI, provider);
+        const shares: bigint = await vaultContract.balanceOf(accountAddress);
+        const valueUusd: bigint =
+          shares > 0n ? await vaultContract.previewRedeem(shares) : 0n;
+        return [place, { shares, valueUusd, tokenId: vault }] as const;
+      } catch (err) {
+        console.warn(`⚠️ ${place}: ${redact(err.message)}`);
+        return undefined;
+      }
+    }),
+  );
+  return Object.fromEntries(entries.filter(e => !!e));
+};
+
 const planPortfolio = async (
   portfolioKey: `portfolio${number}`,
   markets: Record<string, InstrumentMarket>,
   chains: Record<string, ChainConditions>,
 ) => {
   const status = await readPortfolioStatus(portfolioKey);
-  const balances = await getPrincipalBalances(status);
+  const balances = { ...(await getPrincipalBalances(status)) };
+  const shareHoldings = await getShareHoldings(status);
+  for (const [place, { valueUusd }] of Object.entries(shareHoldings)) {
+    // What redeeming pays, rather than the vault's nominal asset value.
+    balances[place] = valueUusd;
+  }
   return {
     status,
-    plan: planPrincipalPhase({
+    plan: planExitPhase({
       portfolioKey,
       status,
       balances,
@@ -441,6 +492,7 @@ const planPortfolio = async (
       chains,
       usdcTokenIds,
       payoutChain: payoutChainOf(status.sourceAccountId),
+      shareHoldings,
     }),
   };
 };
@@ -570,13 +622,13 @@ const describeChains = (chains: Record<string, ChainConditions>) =>
 
 // ----- commands -----
 
-const cmdReport = async (json: boolean) => {
+const cmdReport = async (phase: WindDownPhase, json: boolean) => {
   const { chains, plans, failed } = await planAll();
   const now = new Date().toISOString();
   mkdirSync(stateDir, { recursive: true });
   const file = join(
     stateDir,
-    `report-principal-${now.replace(/[:.]/g, '-')}.json`,
+    `report-${phase}-${now.replace(/[:.]/g, '-')}.json`,
   );
   writeFileSync(
     file,
@@ -638,7 +690,7 @@ const pickTarget = async (target: `portfolio${number}`) => {
 };
 
 /** Plan every portfolio and pick the smallest ready one. */
-const pickSmallest = async () => {
+const pickSmallest = async (phase: WindDownPhase) => {
   const { chains, plans, failed } = await planAll();
   console.log(describeChains(chains));
   // Smallest first, so that problems show up on small amounts.
@@ -666,11 +718,11 @@ const pickSmallest = async () => {
     if (remaining.length) {
       const busy = remaining.filter(p => !p.ready).map(p => p.portfolioKey);
       console.log(
-        `Nothing can be sent now; ${remaining.length} portfolio(s) still have principal positions${busy.length ? `, busy: ${busy.join(', ')}` : ''}. Run report.`,
+        `Nothing can be sent now; ${remaining.length} portfolio(s) still have positions to exit${busy.length ? `, busy: ${busy.join(', ')}` : ''}. Run report.`,
       );
       return EXIT.waiting;
     }
-    console.log('Phase complete: no principal positions left to exit.');
+    console.log(`Phase ${phase} complete: no positions left to exit.`);
     return EXIT.done;
   }
   return {
@@ -680,7 +732,7 @@ const pickSmallest = async () => {
   };
 };
 
-const cmdNext = async (only?: string) => {
+const cmdNext = async (phase: WindDownPhase, only?: string) => {
   const state = readState();
   const locked = await checkLock(state);
   if (locked !== undefined) return locked;
@@ -688,7 +740,7 @@ const cmdNext = async (only?: string) => {
   const target = only && (/^\d+$/.test(only) ? `portfolio${only}` : only);
   const picked = target
     ? await pickTarget(target as `portfolio${number}`)
-    : await pickSmallest();
+    : await pickSmallest(phase);
   if (typeof picked === 'number') return picked;
   const { plan, chains, othersReady } = picked;
   const gas = Object.fromEntries(
@@ -703,7 +755,7 @@ const cmdNext = async (only?: string) => {
   const submission: Submission = {
     version: SUBMISSION_VERSION,
     contract,
-    phase: 'principal',
+    phase,
     createdAt: new Date().toISOString(),
     plan,
     gas,
@@ -713,7 +765,7 @@ const cmdNext = async (only?: string) => {
   mkdirSync(dir, { recursive: true });
   const file = join(
     dir,
-    `${submission.createdAt.replace(/[:.]/g, '-')}-${plan.portfolioKey}-principal.json`,
+    `${submission.createdAt.replace(/[:.]/g, '-')}-${plan.portfolioKey}-${phase}.json`,
   );
   writeFileSync(file, `${stringifyCanonical(submission, 2)}\n`);
   console.log(`\n${describePlan(plan)}`);
@@ -795,11 +847,13 @@ const cmdSubmit = async (
     instrumentTvls: {},
     holdings: fresh.holdings,
   };
+  // Independent exits run in parallel (see PortfolioPhasePlan.order).
+  const plan = fresh.order ? { flow: steps, order: fresh.order } : steps;
   const args = [
     fresh.portfolioId,
     fresh.syncState,
     fresh.type,
-    steps,
+    plan,
     observations,
   ] as const;
   if (dryRun) {
@@ -930,15 +984,23 @@ const { positionals, values } = parseArgs({
     'dry-run': { type: 'boolean' },
     json: { type: 'boolean' },
     portfolio: { type: 'string' },
+    phase: { type: 'string', default: 'exit' },
   },
 });
 const [command, ...rest] = positionals;
 const run = async (): Promise<number> => {
+  const phase = values.phase as WindDownPhase;
+  if (!WIND_DOWN_PHASES.includes(phase)) {
+    console.error(
+      `--phase must be one of ${WIND_DOWN_PHASES.join(', ')}, not ${phase}`,
+    );
+    return EXIT.error;
+  }
   switch (command) {
     case 'report':
-      return cmdReport(!!values.json);
+      return cmdReport(phase, !!values.json);
     case 'next':
-      return cmdNext(values.portfolio);
+      return cmdNext(phase, values.portfolio);
     case 'submit':
       if (rest.length !== 1) break;
       return cmdSubmit(rest[0], values.confirm, !!values['dry-run']);

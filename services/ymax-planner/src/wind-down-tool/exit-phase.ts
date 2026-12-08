@@ -1,6 +1,7 @@
 /**
- * @file Wind-down phase 1: exit principal positions (Aave, Compound) into the
- * account on the position's own chain (AGO-1813).
+ * @file Wind-down exits: take every exitable position, principal (Aave,
+ * Compound) and shares (Morpho vaults), into the account on the position's
+ * own chain, all in one plan (AGO-1813).
  *
  * Pure planning: every input is an observation passed in, so the same inputs
  * always give the same plan. Each portfolio gets at most one `rebalance` flow
@@ -8,8 +9,11 @@
  *
  * - a position that fits the withdrawal cap is exited with `withdraw.max`, so
  *   interest accrued until execution doesn't leave dust behind;
- * - a larger position is cut by an exact amount (a chunk), and exited in later
- *   rounds;
+ * - a larger position is cut by a chunk, and exited in later rounds: an exact
+ *   USDC amount for principal, a number of shares (`withdraw.amountOfShares`)
+ *   for shares;
+ * - exits and share chunks state their current value less 1 bp as the
+ *   minimum the contract enforces, which is also the amount YDS shows;
  * - dust, positions on chains with elevated gas, and positions without
  *   liquidity data are left for later, with a reason.
  */
@@ -104,7 +108,6 @@ export type PositionAction =
   | 'chunk'
   | 'dust'
   | 'deferred'
-  | 'later-phase'
   | 'report-only'
   | 'empty';
 
@@ -123,12 +126,33 @@ export type PositionDecision = {
 export type PlainStep = {
   src: string;
   dest: string;
-  /** micro-USDC; a minimum when `withdraw.max`, otherwise exact */
+  /**
+   * micro-USDC: a minimum when `withdraw.max` or `withdraw.amountOfShares`,
+   * otherwise exact
+   */
   amount: bigint;
   /** ubld */
   fee: bigint;
-  withdraw?: { max: true };
+  withdraw?: { max: true } | { amountOfShares: bigint };
 };
+
+/**
+ * How a position is exited: by USDC amount (principal: Aave, Compound) or by
+ * shares (Morpho vaults). Other positions are only reported.
+ */
+export type ExitKind = 'principal' | 'shares' | 'report-only';
+
+/** An observed share position (Morpho vault). */
+export type ShareHolding = {
+  shares: bigint;
+  /** What redeeming all the shares would pay now (`previewRedeem`). */
+  valueUusd: Uusd;
+  /** The vault (share token) address. */
+  tokenId: string;
+};
+
+/** The contract enforces a minimum only up to this many shares. */
+export const MAX_MINIMUM_BEARING_SHARES = 10n ** 27n;
 
 export type PortfolioPhasePlan = {
   portfolioKey: `portfolio${number}`;
@@ -140,6 +164,13 @@ export type PortfolioPhasePlan = {
   /** False while a flow of this portfolio is running. */
   ready: boolean;
   steps: PlainStep[];
+  /**
+   * The plan's partial order: present (and empty) when there are several
+   * steps, so that they all start at once. Each exit draws only on its own
+   * position, so none waits for another. Absent, the contract would run them
+   * one after the other.
+   */
+  order?: [stepIndex: number, prerequisiteIndexes: number[]][];
   holdings: TypedHoldingDetail[];
   decisions: PositionDecision[];
   /** Value the steps move, counting exits at their observed balance. */
@@ -164,21 +195,19 @@ export const formatUsd = (uusd: bigint) => {
   return `${sign}$${dollars}.${`${cents % 100n}`.padStart(2, '0')}`;
 };
 
-/** The phase a position belongs to; positions of other kinds are only reported. */
+/** How a position is exited, and on which chain. */
 export const classifyPosition = (
   place: string,
-):
-  | { chain: string; phase: 'principal' | 'shares' | 'report-only' }
-  | undefined => {
+): { chain: string; exit: ExitKind } | undefined => {
   if (!Object.hasOwn(PoolPlaces, place)) return undefined;
   const { protocol, chainName } = PoolPlaces[place as keyof typeof PoolPlaces];
   if (protocol === 'Aave' || protocol === 'Compound') {
-    return { chain: chainName, phase: 'principal' };
+    return { chain: chainName, exit: 'principal' };
   }
   if (isERC4626MorphoInstrumentId(place as any)) {
-    return { chain: chainName, phase: 'shares' };
+    return { chain: chainName, exit: 'shares' };
   }
-  return { chain: chainName, phase: 'report-only' };
+  return { chain: chainName, exit: 'report-only' };
 };
 
 /**
@@ -261,9 +290,10 @@ export const decidePrincipalPosition = ({
 };
 
 /**
- * Plan one portfolio's principal exits for this round.
+ * Plan one portfolio's exits for this round, in one flow: principal positions
+ * (Aave, Compound) by USDC amount, share positions (Morpho vaults) by shares.
  */
-export const planPrincipalPhase = ({
+export const planExitPhase = ({
   portfolioKey,
   status,
   balances,
@@ -271,12 +301,18 @@ export const planPrincipalPhase = ({
   chains,
   usdcTokenIds,
   payoutChain,
+  shareHoldings = {},
   thresholds = DEFAULT_THRESHOLDS,
 }: {
   portfolioKey: `portfolio${number}`;
   status: PortfolioStatusView;
-  /** Observed balances of positions and of chain accounts (`@Chain`). */
+  /**
+   * Observed balances of positions and of chain accounts (`@Chain`). For a
+   * share position, what redeeming it would pay.
+   */
   balances: Partial<Record<string, Uusd>>;
+  /** Observed share positions (Morpho vaults). */
+  shareHoldings?: Partial<Record<string, ShareHolding>>;
   /**
    * The chain the owner is paid on (that of `sourceAccountId`); undefined for
    * a cosmos-owned portfolio, which has none yet.
@@ -322,15 +358,10 @@ export const planPrincipalPhase = ({
       });
       continue;
     }
-    const { chain, phase } = kind;
-    if (phase !== 'principal') {
+    const { chain } = kind;
+    if (kind.exit === 'report-only') {
       if (balanceUusd !== 0n) {
-        decisions.push({
-          place,
-          chain,
-          balanceUusd,
-          action: phase === 'shares' ? 'later-phase' : 'report-only',
-        });
+        decisions.push({ place, chain, balanceUusd, action: 'report-only' });
       }
       continue;
     }
@@ -366,11 +397,56 @@ export const planPrincipalPhase = ({
     }
     decisions.push(decision);
     const dest = `@${chain}`;
-    if (decision.action === 'exit') {
+    if (decision.action !== 'exit' && decision.action !== 'chunk') continue;
+    const defer = (reason: string) => {
+      decision.action = 'deferred';
+      decision.reason = reason;
+      delete decision.takeUusd;
+    };
+    const take = decision.takeUusd!;
+    if (kind.exit === 'shares') {
+      const holding = shareHoldings[place];
+      if (!holding || holding.shares <= 0n || holding.valueUusd <= 0n) {
+        defer('share holding not observed');
+        continue;
+      }
+      // Shares in proportion to the dollars taken, rounded down.
+      const shares =
+        decision.action === 'exit'
+          ? holding.shares
+          : (holding.shares * take) / holding.valueUusd;
+      if (shares <= 0n) {
+        defer('chunk rounds to 0 shares');
+        continue;
+      }
+      if (shares > MAX_MINIMUM_BEARING_SHARES) {
+        defer('too many shares for the contract to enforce a minimum');
+        continue;
+      }
+      // What redeeming them pays now, less 1 bp: the minimum the contract
+      // enforces, and the amount YDS shows.
+      const value = (holding.valueUusd * shares) / holding.shares;
+      steps.push({
+        src: place,
+        dest,
+        amount: exitMinimum(value),
+        fee: BLD_PER_STEP_UBLD,
+        withdraw:
+          decision.action === 'exit'
+            ? { max: true }
+            : { amountOfShares: shares },
+      });
+      holdings.push({
+        place: place as any,
+        kind: 'shares',
+        tokenId: holding.tokenId.toLowerCase() as `0x${string}`,
+        amount: holding.shares,
+        valueUusd: holding.valueUusd,
+      });
+    } else if (decision.action === 'exit') {
       const tokenId = usdcTokenIds[chain];
       if (!tokenId) {
-        decision.action = 'deferred';
-        decision.reason = `no USDC token configured for ${chain}`;
+        defer(`no USDC token configured for ${chain}`);
         continue;
       }
       steps.push({
@@ -387,17 +463,13 @@ export const planPrincipalPhase = ({
         amount: balanceUusd!,
         valueUusd: balanceUusd!,
       });
-      moveUusd += balanceUusd!;
-    } else if (decision.action === 'chunk') {
-      steps.push({
-        src: place,
-        dest,
-        amount: decision.takeUusd!,
-        fee: BLD_PER_STEP_UBLD,
-      });
-      moveUusd += decision.takeUusd!;
+    } else {
+      steps.push({ src: place, dest, amount: take, fee: BLD_PER_STEP_UBLD });
+    }
+    moveUusd += take;
+    if (decision.action === 'chunk') {
       flags.push(
-        `partial exit of ${place}: ${formatUsd(decision.takeUusd!)} of ${formatUsd(balanceUsdOrZero(decision))} (${decision.reason})`,
+        `partial exit of ${place}: ${formatUsd(take)} of ${formatUsd(balanceUsdOrZero(decision))} (${decision.reason})`,
       );
     }
   }
@@ -437,6 +509,7 @@ export const planPrincipalPhase = ({
     ...(payoutChain && { payoutChain }),
     ready,
     steps,
+    ...(steps.length > 1 && { order: [] }),
     holdings,
     decisions,
     moveUusd,

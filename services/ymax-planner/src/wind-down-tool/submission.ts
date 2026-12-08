@@ -9,20 +9,31 @@
  */
 import { createHash } from 'node:crypto';
 
-import type { PlainStep, PortfolioPhasePlan } from './principal-phase.ts';
+import type { PlainStep, PortfolioPhasePlan } from './exit-phase.ts';
+
+/**
+ * The wind-down phases, run across all portfolios one after the other:
+ * `exit` takes every exitable position into the chain accounts. Reward claims,
+ * reward swaps and payouts to owners come later.
+ */
+export const WIND_DOWN_PHASES = ['exit'] as const;
+export type WindDownPhase = (typeof WIND_DOWN_PHASES)[number];
 
 export const SUBMISSION_VERSION = 1;
 
 /** Older submissions are refused: their observations are stale. */
 export const SUBMISSION_MAX_AGE_MS = 15 * 60 * 1000;
 
-/** Exit balances may drift (interest) by this much between review and send. */
+/**
+ * Between review and send, observed balances, amounts and share counts may
+ * drift by this much (interest, liquidity, share price).
+ */
 export const HOLDING_DRIFT_BPS = 100n;
 
 export type Submission = {
   version: typeof SUBMISSION_VERSION;
   contract: 'ymax0' | 'ymax1';
-  phase: 'principal';
+  phase: WindDownPhase;
   createdAt: string;
   plan: PortfolioPhasePlan;
   /** Per chain the steps touch: base fee now and the limit. */
@@ -60,13 +71,22 @@ export const digestOf = (submission: Submission): string =>
     .digest('hex')
     .slice(0, 16);
 
-const stepShape = ({ src, dest, withdraw, amount }: PlainStep) =>
-  `${src}->${dest}${withdraw?.max ? ' max' : ` ${amount}`}`;
+const stepKind = ({ withdraw }: PlainStep) =>
+  !withdraw ? 'exact' : 'max' in withdraw ? 'max' : 'shares';
+
+const stepShape = (step: PlainStep) =>
+  `${step.src}->${step.dest} ${stepKind(step)}`;
+
+/** Whether `after` is within HOLDING_DRIFT_BPS of `before`. */
+const isClose = (before: bigint, after: bigint) => {
+  const diff = after > before ? after - before : before - after;
+  return diff * 10_000n <= before * HOLDING_DRIFT_BPS;
+};
 
 /**
  * Why a fresh plan can't be sent in place of the confirmed one, if it can't.
- * Exits may see a slightly larger balance (accrued interest) or slightly
- * smaller; anything else must match exactly.
+ * The steps must be the same moves of the same kinds; their amounts, share
+ * counts and observed balances may drift a little (HOLDING_DRIFT_BPS).
  */
 export const compareWithConfirmed = (
   confirmed: PortfolioPhasePlan,
@@ -89,15 +109,40 @@ export const compareWithConfirmed = (
     problems.push(
       `steps changed: [${shapes(confirmed)}] -> [${shapes(fresh)}]`,
     );
+    return problems;
+  }
+  if (JSON.stringify(confirmed.order) !== JSON.stringify(fresh.order)) {
+    problems.push('step order changed');
+  }
+  for (const [i, before] of confirmed.steps.entries()) {
+    const after = fresh.steps[i];
+    if (!isClose(before.amount, after.amount)) {
+      problems.push(
+        `${before.src} amount moved by more than ${HOLDING_DRIFT_BPS} bps: ${before.amount} -> ${after.amount}`,
+      );
+    }
+    const sharesBefore =
+      before.withdraw && 'amountOfShares' in before.withdraw
+        ? before.withdraw.amountOfShares
+        : undefined;
+    const sharesAfter =
+      after.withdraw && 'amountOfShares' in after.withdraw
+        ? after.withdraw.amountOfShares
+        : undefined;
+    if (
+      sharesBefore !== undefined &&
+      sharesAfter !== undefined &&
+      !isClose(sharesBefore, sharesAfter)
+    ) {
+      problems.push(
+        `${before.src} shares moved by more than ${HOLDING_DRIFT_BPS} bps: ${sharesBefore} -> ${sharesAfter}`,
+      );
+    }
   }
   for (const before of confirmed.holdings) {
     const after = fresh.holdings.find(h => h.place === before.place);
     if (!after) continue; // reported as a step change
-    const diff =
-      after.amount > before.amount
-        ? after.amount - before.amount
-        : before.amount - after.amount;
-    if (diff * 10_000n > before.amount * HOLDING_DRIFT_BPS) {
+    if (!isClose(before.amount, after.amount)) {
       problems.push(
         `${before.place} balance moved by more than ${HOLDING_DRIFT_BPS} bps: ${before.amount} -> ${after.amount}`,
       );

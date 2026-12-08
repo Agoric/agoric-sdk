@@ -8,9 +8,10 @@ import {
   decidePrincipalPosition,
   exitMinimum,
   formatUsd,
-  planPrincipalPhase,
+  MAX_MINIMUM_BEARING_SHARES,
+  planExitPhase,
   type ChainConditions,
-} from '../src/wind-down-tool/principal-phase.ts';
+} from '../src/wind-down-tool/exit-phase.ts';
 import {
   compareWithConfirmed,
   digestOf,
@@ -151,8 +152,8 @@ const status = {
   flowsRunning: {},
 };
 
-test('planPrincipalPhase: one rebalance flow of exits and chunks', t => {
-  const plan = planPrincipalPhase({
+test('planExitPhase: one rebalance flow of exits and chunks', t => {
+  const plan = planExitPhase({
     portfolioKey: 'portfolio12',
     status,
     balances: {
@@ -199,13 +200,16 @@ test('planPrincipalPhase: one rebalance flow of exits and chunks', t => {
     },
   ]);
   t.is(plan.moveUusd, usd(901_234.5));
+  // Two independent exits: they start at once.
+  t.deepEqual(plan.order, []);
   t.deepEqual(
     plan.decisions.map(d => [d.place, d.action]),
     [
       ['Aave_Arbitrum', 'exit'],
       ['Beefy_re7_Avalanche', 'report-only'],
       ['Compound_Arbitrum', 'chunk'],
-      ['ERC4626_morphoClearstarUsdcCore_Ethereum', 'later-phase'],
+      // Exited in the same flow once Ethereum's total is observed.
+      ['ERC4626_morphoClearstarUsdcCore_Ethereum', 'deferred'],
     ],
   );
   t.true(
@@ -215,8 +219,8 @@ test('planPrincipalPhase: one rebalance flow of exits and chunks', t => {
   t.true(plan.flags.some(f => f.startsWith('Beefy_re7_Avalanche not handled')));
 });
 
-test('planPrincipalPhase: busy and cosmos-owned portfolios are flagged', t => {
-  const plan = planPrincipalPhase({
+test('planExitPhase: busy and cosmos-owned portfolios are flagged', t => {
+  const plan = planExitPhase({
     portfolioKey: 'portfolio3',
     status: {
       ...status,
@@ -234,8 +238,8 @@ test('planPrincipalPhase: busy and cosmos-owned portfolios are flagged', t => {
   t.true(plan.flags.includes('cosmos-owned portfolio (no EVM owner)'));
 });
 
-test('planPrincipalPhase: chains under $1 in all are left alone, except the payout chain', t => {
-  const plan = planPrincipalPhase({
+test('planExitPhase: chains under $1 in all are left alone, except the payout chain', t => {
+  const plan = planExitPhase({
     portfolioKey: 'portfolio5',
     status: {
       ...status,
@@ -281,8 +285,8 @@ test('planPrincipalPhase: chains under $1 in all are left alone, except the payo
   t.regex(plan.decisions[1].reason!, /Base holds \$0\.9000 in all/);
 });
 
-test('planPrincipalPhase: off the payout chain, an unobserved account defers', t => {
-  const plan = planPrincipalPhase({
+test('planExitPhase: off the payout chain, an unobserved account defers', t => {
+  const plan = planExitPhase({
     portfolioKey: 'portfolio5',
     status: { ...status, positionKeys: ['Aave_Base'] },
     balances: { Aave_Base: usd(100) },
@@ -298,7 +302,7 @@ test('planPrincipalPhase: off the payout chain, an unobserved account defers', t
 });
 
 const basePlan = () =>
-  planPrincipalPhase({
+  planExitPhase({
     portfolioKey: 'portfolio12',
     status,
     balances: { Aave_Arbitrum: usd(1_000) },
@@ -312,7 +316,7 @@ test('submission digest is stable across a JSON round trip', t => {
   const submission: Submission = {
     version: 1,
     contract: 'ymax0',
-    phase: 'principal',
+    phase: 'exit',
     createdAt: '2026-12-07T00:00:00.000Z',
     plan: basePlan(),
     gas: { Arbitrum: { currentWei: 1n, limitWei: 2n } },
@@ -330,7 +334,7 @@ test('submission digest is stable across a JSON round trip', t => {
 test('compareWithConfirmed tolerates interest but not other changes', t => {
   const confirmed = basePlan();
   const withBalance = (b: number, extra: Partial<typeof status> = {}) =>
-    planPrincipalPhase({
+    planExitPhase({
       portfolioKey: 'portfolio12',
       status: { ...status, ...extra },
       balances: { Aave_Arbitrum: usd(b) },
@@ -340,7 +344,11 @@ test('compareWithConfirmed tolerates interest but not other changes', t => {
       payoutChain: 'Arbitrum',
     });
   t.deepEqual(compareWithConfirmed(confirmed, withBalance(1_000.5)), []);
-  t.is(compareWithConfirmed(confirmed, withBalance(1_020)).length, 1);
+  t.true(
+    compareWithConfirmed(confirmed, withBalance(1_020)).some(p =>
+      /Aave_Arbitrum balance moved by more than 100 bps/.test(p),
+    ),
+  );
   t.regex(
     compareWithConfirmed(
       confirmed,
@@ -359,4 +367,146 @@ test('compareWithConfirmed tolerates interest but not other changes', t => {
     compareWithConfirmed(confirmed, withBalance(0.04))[0],
     /steps changed/,
   );
+});
+
+const MORPHO = 'ERC4626_morphoClearstarUsdcCore_Ethereum';
+const VAULT = '0x62fE596d59fB077c2Df736dF212E0AFfb522dC78';
+
+const sharesPlan = (
+  holding: { shares: bigint; valueUusd: bigint } | undefined,
+  { liquidity = 1e7, extra = {} as Record<string, bigint> } = {},
+) =>
+  planExitPhase({
+    portfolioKey: 'portfolio7',
+    status: {
+      ...status,
+      positionKeys: [MORPHO],
+      sourceAccountId: 'eip155:1:0x1111111111111111111111111111111111111111',
+    },
+    balances: {
+      '@Ethereum': 0n,
+      ...(holding && { [MORPHO]: holding.valueUusd }),
+      ...extra,
+    },
+    markets: { [MORPHO]: { liquidityUusd: usd(liquidity) } },
+    chains: { Ethereum: okChain(0) },
+    usdcTokenIds: {},
+    payoutChain: 'Ethereum',
+    shareHoldings: holding && { [MORPHO]: { ...holding, tokenId: VAULT } },
+  });
+
+test('Morpho: a full exit redeems all shares, stating their value as minimum', t => {
+  const plan = sharesPlan({ shares: 900n * 10n ** 18n, valueUusd: usd(1_000) });
+  t.deepEqual(plan.steps, [
+    {
+      src: MORPHO,
+      dest: '@Ethereum',
+      amount: usd(1_000) - 100_000n,
+      fee: BLD_PER_STEP_UBLD,
+      withdraw: { max: true },
+    },
+  ]);
+  t.deepEqual(plan.holdings, [
+    {
+      place: MORPHO,
+      kind: 'shares',
+      tokenId: VAULT.toLowerCase(),
+      amount: 900n * 10n ** 18n,
+      valueUusd: usd(1_000),
+    },
+  ]);
+  t.is(plan.order, undefined, 'a single step needs no order');
+});
+
+test('Morpho: a chunk redeems shares in proportion, with a proportional minimum', t => {
+  // $10k liquidity: cap $9,000 of $20,000
+  const plan = sharesPlan(
+    { shares: 18_000n * 10n ** 18n, valueUusd: usd(20_000) },
+    { liquidity: 10_000 },
+  );
+  const shares = (18_000n * 10n ** 18n * usd(9_000)) / usd(20_000);
+  t.deepEqual(plan.steps, [
+    {
+      src: MORPHO,
+      dest: '@Ethereum',
+      amount: usd(9_000) - 900_000n,
+      fee: BLD_PER_STEP_UBLD,
+      withdraw: { amountOfShares: shares },
+    },
+  ]);
+  t.is(plan.moveUusd, usd(9_000));
+  t.true(plan.flags.some(f => f.startsWith(`partial exit of ${MORPHO}`)));
+});
+
+test('Morpho: unobserved or oversized share holdings defer', t => {
+  t.like(sharesPlan(undefined, { extra: { [MORPHO]: usd(100) } }).decisions, [
+    { place: MORPHO, action: 'deferred', reason: 'share holding not observed' },
+  ]);
+  t.like(
+    sharesPlan({
+      shares: MAX_MINIMUM_BEARING_SHARES + 1n,
+      valueUusd: usd(100),
+    }).decisions[0],
+    {
+      action: 'deferred',
+      reason: 'too many shares for the contract to enforce a minimum',
+    },
+  );
+});
+
+test('exit: principal and share positions leave in one parallel flow', t => {
+  const plan = planExitPhase({
+    portfolioKey: 'portfolio7',
+    status: {
+      ...status,
+      positionKeys: ['Aave_Ethereum', MORPHO],
+      sourceAccountId: 'eip155:1:0x1111111111111111111111111111111111111111',
+    },
+    balances: { '@Ethereum': 0n, Aave_Ethereum: usd(300), [MORPHO]: usd(200) },
+    markets: {
+      Aave_Ethereum: { liquidityUusd: usd(1e7) },
+      [MORPHO]: { liquidityUusd: usd(1e7) },
+    },
+    chains: { Ethereum: okChain(0) },
+    usdcTokenIds: { Ethereum: USDC_ARB },
+    payoutChain: 'Ethereum',
+    shareHoldings: {
+      [MORPHO]: { shares: 10n ** 20n, valueUusd: usd(200), tokenId: VAULT },
+    },
+  });
+  t.deepEqual(
+    plan.steps.map(s => [s.src, s.withdraw]),
+    [
+      ['Aave_Ethereum', { max: true }],
+      [MORPHO, { max: true }],
+    ],
+  );
+  t.deepEqual(
+    plan.holdings.map(h => [h.place, h.kind]),
+    [
+      ['Aave_Ethereum', 'principal'],
+      [MORPHO, 'shares'],
+    ],
+  );
+  t.deepEqual(plan.order, []);
+  t.is(plan.moveUusd, usd(500));
+});
+
+test('compareWithConfirmed tolerates drifting chunks and share counts', t => {
+  const chunk = (liquidity: number, valueUsd = 20_000) =>
+    sharesPlan(
+      { shares: 18_000n * 10n ** 18n, valueUusd: usd(valueUsd) },
+      { liquidity },
+    );
+  const confirmed = chunk(10_000);
+  // Liquidity moved 0.5%: amounts and shares move 0.5%.
+  t.deepEqual(compareWithConfirmed(confirmed, chunk(10_050)), []);
+  // Share price moved 0.5%: fewer shares for the same dollars.
+  t.deepEqual(compareWithConfirmed(confirmed, chunk(10_000, 20_100)), []);
+  // Liquidity moved 5%.
+  const problems = compareWithConfirmed(confirmed, chunk(10_500));
+  t.true(problems.some(p => /amount moved by more than 100 bps/.test(p)));
+  t.true(problems.some(p => /shares moved by more than 100 bps/.test(p)));
+  // Now an exit, not a chunk.
+  t.regex(compareWithConfirmed(confirmed, chunk(1e7))[0], /steps changed/);
 });
