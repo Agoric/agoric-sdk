@@ -106,6 +106,7 @@ export type PortfolioStatusView = {
 export type PositionAction =
   | 'exit'
   | 'chunk'
+  | 'claim'
   | 'dust'
   | 'deferred'
   | 'report-only'
@@ -113,6 +114,8 @@ export type PositionAction =
 
 export type PositionDecision = {
   place: string;
+  /** For a reward: the token it is paid in, as a label. */
+  token?: string;
   chain?: string;
   /** Observed balance; undefined if it couldn't be read. */
   balanceUusd?: Uusd;
@@ -134,6 +137,21 @@ export type PlainStep = {
   /** ubld */
   fee: bigint;
   withdraw?: { max: true } | { amountOfShares: bigint };
+  /** A Merkl claim, selecting `merklClaims[index]` of the plan. */
+  claimRewards?: { protocol: 'merkl'; index: number };
+};
+
+/**
+ * Evidence of a Merkl entitlement, as `startWindDown` takes it in
+ * `observations.merklClaims`: the contract derives the claim from it.
+ */
+export type PlainMerklClaim = {
+  accountPlace: `@${string}`;
+  distributor: `0x${string}`;
+  tokenId: `0x${string}`;
+  cumulativeAmount: bigint;
+  claimedAmount: bigint;
+  proofs: `0x${string}`[];
 };
 
 /**
@@ -157,7 +175,7 @@ export const MAX_MINIMUM_BEARING_SHARES = 10n ** 27n;
 export type PortfolioPhasePlan = {
   portfolioKey: `portfolio${number}`;
   portfolioId: number;
-  type: 'rebalance';
+  type: 'rebalance' | 'claimRewards';
   syncState: { policyVersion: number; rebalanceCount: number };
   /** The chain the owner is paid on, if known. */
   payoutChain?: string;
@@ -172,6 +190,8 @@ export type PortfolioPhasePlan = {
    */
   order?: [stepIndex: number, prerequisiteIndexes: number[]][];
   holdings: TypedHoldingDetail[];
+  /** Evidence the claim steps select, for a `claimRewards` plan. */
+  merklClaims?: PlainMerklClaim[];
   decisions: PositionDecision[];
   /** Value the steps move, counting exits at their observed balance. */
   moveUusd: Uusd;

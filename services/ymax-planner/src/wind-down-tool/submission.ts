@@ -13,10 +13,11 @@ import type { PlainStep, PortfolioPhasePlan } from './exit-phase.ts';
 
 /**
  * The wind-down phases, run across all portfolios one after the other:
- * `exit` takes every exitable position into the chain accounts. Reward claims,
- * reward swaps and payouts to owners come later.
+ * `exit` takes every exitable position into the chain accounts, then `claim`
+ * claims Merkl rewards into them. Reward swaps and payouts to owners come
+ * later.
  */
-export const WIND_DOWN_PHASES = ['exit'] as const;
+export const WIND_DOWN_PHASES = ['exit', 'claim'] as const;
 export type WindDownPhase = (typeof WIND_DOWN_PHASES)[number];
 
 export const SUBMISSION_VERSION = 1;
@@ -71,11 +72,16 @@ export const digestOf = (submission: Submission): string =>
     .digest('hex')
     .slice(0, 16);
 
-const stepKind = ({ withdraw }: PlainStep) =>
-  !withdraw ? 'exact' : 'max' in withdraw ? 'max' : 'shares';
+const stepKind = ({ withdraw, claimRewards }: PlainStep) => {
+  if (claimRewards) return `claim ${claimRewards.protocol}`;
+  return !withdraw ? 'exact' : 'max' in withdraw ? 'max' : 'shares';
+};
 
-const stepShape = (step: PlainStep) =>
-  `${step.src}->${step.dest} ${stepKind(step)}`;
+/** The token a claim step claims, so that a different one shows. */
+const claimedToken = (plan: PortfolioPhasePlan, step: PlainStep) =>
+  step.claimRewards
+    ? ` ${plan.merklClaims?.[step.claimRewards.index]?.tokenId.toLowerCase()}`
+    : '';
 
 /** Whether `after` is within HOLDING_DRIFT_BPS of `before`. */
 const isClose = (before: bigint, after: bigint) => {
@@ -104,7 +110,13 @@ export const compareWithConfirmed = (
     );
   }
   if (!fresh.ready) problems.push('a flow is running on this portfolio');
-  const shapes = (p: PortfolioPhasePlan) => p.steps.map(stepShape).join(', ');
+  if (confirmed.type !== fresh.type) {
+    problems.push(`flow type changed: ${confirmed.type} -> ${fresh.type}`);
+  }
+  const shapes = (p: PortfolioPhasePlan) =>
+    p.steps
+      .map(s => `${s.src}->${s.dest} ${stepKind(s)}${claimedToken(p, s)}`)
+      .join(', ');
   if (shapes(confirmed) !== shapes(fresh)) {
     problems.push(
       `steps changed: [${shapes(confirmed)}] -> [${shapes(fresh)}]`,
@@ -136,6 +148,17 @@ export const compareWithConfirmed = (
     ) {
       problems.push(
         `${before.src} shares moved by more than ${HOLDING_DRIFT_BPS} bps: ${sharesBefore} -> ${sharesAfter}`,
+      );
+    }
+  }
+  // A new root may add to an entitlement; the fresh proofs are sent.
+  for (const [i, before] of (confirmed.merklClaims ?? []).entries()) {
+    const after = fresh.merklClaims?.[i];
+    if (!after) continue; // reported as a step change
+    const owed = (c: typeof before) => c.cumulativeAmount - c.claimedAmount;
+    if (!isClose(owed(before), owed(after))) {
+      problems.push(
+        `${before.accountPlace} ${before.tokenId} claimable moved by more than ${HOLDING_DRIFT_BPS} bps: ${owed(before)} -> ${owed(after)}`,
       );
     }
   }

@@ -7,9 +7,10 @@
  *
  * - `report`: plan the phase for every portfolio, read-only, and write it out.
  *
- * Phases run across all portfolios one after the other. So far there is one,
- * `exit`: take every exitable position (Aave, Compound, Morpho) into the
- * account on its own chain, in one flow per portfolio.
+ * Phases run across all portfolios one after the other: `exit` takes every
+ * exitable position (Aave, Compound, Morpho) into the account on its own
+ * chain, then `claim` claims the accounts' Merkl rewards; one flow per
+ * portfolio.
  * - `next`: if no wind-down flow is running, plan the next portfolio from live
  *   data and write a submission file, with its digest and flags.
  * - `submit <file> --confirm <digest>`: plan the portfolio again, check that
@@ -23,6 +24,7 @@
  *
  * Environment (also read from `$DOTENV`, default `.env.wind-down`):
  * CONTRACT_INSTANCE (ymax0 | ymax1), ALCHEMY_API_KEY, MNEMONIC (submit only),
+ * ONE_INCH_KEY (claim phase: prices reward tokens),
  * AGORIC_NET (default main), YDS_URL (default per instance), STATE_DIR,
  * EXCLUDE_PORTFOLIOS_YMAX0 / EXCLUDE_PORTFOLIOS_YMAX1 (comma-separated ids to
  * leave alone).
@@ -80,6 +82,11 @@ import {
   type PortfolioStatusView,
 } from '../src/wind-down-tool/exit-phase.ts';
 import {
+  planClaimPhase,
+  type MerklEntitlement,
+  type MerklRootState,
+} from '../src/wind-down-tool/claim-phase.ts';
+import {
   judgeActivity,
   type ActivityLookup,
 } from '../src/wind-down-tool/activity.ts';
@@ -132,7 +139,9 @@ const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
 
 Phases (--phase, for report and next; submit reads it from the file):
   exit  take every Aave, Compound and Morpho position into the account on
-        its own chain, in one flow per portfolio (default)`;
+        its own chain, in one flow per portfolio (default)
+  claim claim the Merkl rewards of every EVM account that are worth it,
+        once the distributor's root includes them`;
 
 // ----- environment (ambient authority stays in this entrypoint) -----
 
@@ -193,7 +202,8 @@ type FlowRef = {
 };
 type ToolState = {
   inFlight?: FlowRef;
-  history: (FlowRef & { outcome: string })[];
+  /** `settledAt`: when the tool saw how it ended. */
+  history: (FlowRef & { outcome: string; settledAt?: string })[];
 };
 
 const readState = (): ToolState =>
@@ -240,9 +250,13 @@ if (!alchemyApiKey) {
   console.error('ALCHEMY_API_KEY is required');
   process.exit(EXIT.error);
 }
-/** Never print the API key, wherever an error might quote it. */
-const redact = (text: string) =>
-  text.split(alchemyApiKey).join('<ALCHEMY_API_KEY>');
+const oneInchKey = env.ONE_INCH_KEY;
+/** Never print an API key, wherever an error might quote it. */
+const redact = (text: string) => {
+  let out = text.split(alchemyApiKey).join('<ALCHEMY_API_KEY>');
+  if (oneInchKey) out = out.split(oneInchKey).join('<ONE_INCH_KEY>');
+  return out;
+};
 const chainIds = CaipChainIds.mainnet as Record<string, CaipChainId>;
 // The key goes in a header, not the URL, because errors quote the URL (as
 // in YDS's alchemy-kit).
@@ -470,17 +484,287 @@ const getShareHoldings = async (
   return Object.fromEntries(entries.filter(e => !!e));
 };
 
+// ----- Merkl rewards (claim phase) -----
+
+const MERKL_API = 'https://api.merkl.xyz';
+const MERKL_DISTRIBUTOR_ABI = [
+  'function getMerkleRoot() view returns (bytes32)',
+  'function claimed(address user, address token) view returns (uint208 amount, uint48 timestamp, bytes32 merkleRoot)',
+  'function endOfDisputePeriod() view returns (uint48)',
+  'function disputePeriod() view returns (uint48)',
+];
+/** The distributor's dispute period is counted in these, as are its roots. */
+const MERKL_EPOCH_MS = 3_600_000;
+const ONE_INCH_API = 'https://api.1inch.dev/swap/v6.1';
+/** The 1inch free tier allows a request per second. */
+const ONE_INCH_SPACING_MS = 1_100;
+
+const getMerklJson = async <T>(path: string): Promise<T> => {
+  for (let attempt = 1; ; attempt += 1) {
+    const resp = await fetch(`${MERKL_API}${path}`);
+    if (resp.ok) return resp.json() as Promise<T>;
+    if (attempt >= 3 || (resp.status < 500 && resp.status !== 429)) {
+      throw Error(`Merkl ${path}: HTTP ${resp.status}`);
+    }
+    await delay(2_000 * attempt);
+  }
+};
+
+const distributorOf = (chain: string) =>
+  (axelarConfig as Record<string, { contracts: Record<string, string> }>)[chain]
+    ?.contracts.merkleDistributor as `0x${string}` | undefined;
+
+/** Each chain's distributor, read once per run. */
+const merklRootStates = new Map<string, Promise<MerklRootState>>();
+const getMerklRootState = (chain: string): Promise<MerklRootState> => {
+  if (!merklRootStates.has(chain)) {
+    const read = async (): Promise<MerklRootState> => {
+      const distributor = distributorOf(chain);
+      if (!distributor) return {};
+      const md = new Contract(
+        distributor,
+        MERKL_DISTRIBUTOR_ABI,
+        providers[chainIds[chain]],
+      );
+      const [activeRoot, end, period]: [string, bigint, bigint] =
+        await Promise.all([
+          md.getMerkleRoot(),
+          md.endOfDisputePeriod(),
+          md.disputePeriod(),
+        ]);
+      const endMs = Number(end) * 1000;
+      if (endMs > Date.now()) {
+        // A new root is in its dispute period; the previous one is active.
+        return { distributor, activeRoot, nextRootActiveAt: endMs };
+      }
+      // A root's dispute period ends `period` epochs after the end of the
+      // epoch it was posted in: it was posted no earlier than this.
+      const postedAt = endMs - (Number(period) + 1) * MERKL_EPOCH_MS;
+      return { distributor, activeRoot, activeRootPostedAt: postedAt };
+    };
+    merklRootStates.set(chain, read());
+  }
+  return merklRootStates.get(chain)!;
+};
+
+type MerklToken = {
+  chainId: number;
+  address: `0x${string}`;
+  symbol?: string;
+  decimals?: number;
+};
+/** Merkl tokens by Merkl id, for the underlying token of a wrapper. */
+const merklTokens = new Map<string, Promise<MerklToken>>();
+const getMerklToken = (id: string) => {
+  if (!merklTokens.has(id)) {
+    merklTokens.set(id, getMerklJson<MerklToken>(`/v4/tokens/${id}`));
+  }
+  return merklTokens.get(id)!;
+};
+
+let lastOneInchAt = 0;
+/** What `amount` of `token` would swap for in USDC on `chain`, per 1inch. */
+const quoteInUsdc = async (
+  chain: string,
+  token: string,
+  amount: bigint,
+): Promise<bigint> => {
+  if (!oneInchKey) throw Error('ONE_INCH_KEY is not set');
+  const chainId = chainIds[chain].split(':')[1];
+  const url = `${ONE_INCH_API}/${chainId}/quote?src=${token}&dst=${usdcTokenIds[chain]}&amount=${amount}`;
+  for (let attempt = 1; ; attempt += 1) {
+    const wait = lastOneInchAt + ONE_INCH_SPACING_MS - Date.now();
+    if (wait > 0) await delay(wait);
+    lastOneInchAt = Date.now();
+    const resp = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${oneInchKey}`,
+        Accept: 'application/json',
+      },
+    });
+    if (resp.ok) {
+      const { dstAmount } = (await resp.json()) as { dstAmount: string };
+      return BigInt(dstAmount);
+    }
+    if (attempt >= 3 || resp.status !== 429) {
+      const body = await resp.text().catch(() => '');
+      let detail = body.slice(0, 200);
+      try {
+        detail = JSON.parse(body).description ?? detail;
+      } catch {
+        // not JSON
+      }
+      throw Error(`1inch quote: HTTP ${resp.status} ${detail}`);
+    }
+    await delay(2_000 * attempt);
+  }
+};
+
+type MerklApiReward = {
+  amount: string;
+  claimed?: string;
+  pending?: string;
+  proofs?: `0x${string}`[];
+  root?: string;
+  token: MerklToken & { underlyingTokenId?: string };
+};
+
+/**
+ * The Merkl entitlements of the portfolio's EVM accounts, all of them,
+ * whatever campaign paid them: from the Merkl API, with what was claimed read
+ * from the distributor, and priced in USDC.
+ */
+const getMerklEntitlements = async (
+  status: Awaited<ReturnType<typeof readPortfolioStatus>>,
+): Promise<MerklEntitlement[]> => {
+  const out: MerklEntitlement[] = [];
+  for (const [chain, accountId] of Object.entries(status.accountIdByChain)) {
+    if (!evmChains.includes(chain as EvmChain)) continue;
+    const { accountAddress } = parseAccountId(accountId as any);
+    const chainId = Number(chainIds[chain].split(':')[1]);
+    const body = await getMerklJson<
+      { chain: { id: number }; rewards: MerklApiReward[] }[]
+    >(`/v4/users/${accountAddress}/rewards?chainId=${chainId}`);
+    const rewards = body.find(c => c.chain?.id === chainId)?.rewards ?? [];
+    for (const r of rewards) {
+      const cumulativeAmount = BigInt(r.amount);
+      const pendingAmount = BigInt(r.pending ?? 0);
+      if (cumulativeAmount === 0n && pendingAmount === 0n) continue;
+      const tokenId = r.token.address;
+      // On chain, rather than the API's `claimed`, which can lag.
+      let claimedAmount = BigInt(r.claimed ?? 0);
+      const { distributor } = await getMerklRootState(chain);
+      if (distributor) {
+        const md = new Contract(
+          distributor,
+          MERKL_DISTRIBUTOR_ABI,
+          providers[chainIds[chain]],
+        );
+        [claimedAmount] = await md.claimed(accountAddress, tokenId);
+      }
+      // A Merkl wrapper pays out its underlying token, one for one.
+      let payout: MerklToken = r.token;
+      let priceError: string | undefined;
+      if (r.token.underlyingTokenId) {
+        try {
+          const underlying = await getMerklToken(r.token.underlyingTokenId);
+          if (underlying.chainId !== chainId) {
+            priceError = `underlying token is on chain ${underlying.chainId}`;
+          } else if (underlying.decimals !== r.token.decimals) {
+            priceError = 'wrapper and underlying decimals differ';
+          } else {
+            payout = underlying;
+          }
+        } catch (err) {
+          priceError = redact(err.message);
+        }
+      }
+      const paysUsdc =
+        payout.address.toLowerCase() === usdcTokenIds[chain]?.toLowerCase();
+      const claimable =
+        cumulativeAmount > claimedAmount
+          ? cumulativeAmount - claimedAmount
+          : 0n;
+      const total = claimable + pendingAmount;
+      let claimableUusd: bigint | undefined;
+      let pendingUusd: bigint | undefined;
+      if (paysUsdc) {
+        claimableUusd = claimable;
+        pendingUusd = pendingAmount;
+      } else if (!priceError && total > 0n) {
+        try {
+          const value = await quoteInUsdc(chain, payout.address, total);
+          claimableUusd = (value * claimable) / total;
+          pendingUusd = (value * pendingAmount) / total;
+        } catch (err) {
+          priceError = redact(err.message);
+        }
+      }
+      out.push({
+        chain,
+        tokenId,
+        ...(r.token.symbol && { symbol: r.token.symbol }),
+        cumulativeAmount,
+        claimedAmount,
+        pendingAmount,
+        proofs: r.proofs ?? [],
+        ...(r.root && { root: r.root }),
+        ...(payout.symbol && { payoutSymbol: payout.symbol }),
+        paysUsdc,
+        ...(claimableUusd !== undefined && { claimableUusd }),
+        ...(pendingUusd !== undefined && { pendingUusd }),
+        ...(priceError && { priceError }),
+      });
+    }
+  }
+  return out;
+};
+
+/** When the tool last sent an exit of the portfolio that completed. */
+const lastExitAt = (portfolioKey: string) => {
+  const times = readState()
+    .history.filter(
+      h =>
+        h.portfolioKey === portfolioKey &&
+        h.phase === 'exit' &&
+        h.outcome === 'done',
+    )
+    .map(h => Date.parse(h.settledAt ?? h.submittedAt));
+  return times.length ? Math.max(...times) : undefined;
+};
+
 const planPortfolio = async (
+  phase: WindDownPhase,
   portfolioKey: `portfolio${number}`,
   markets: Record<string, InstrumentMarket>,
   chains: Record<string, ChainConditions>,
 ) => {
   const status = await readPortfolioStatus(portfolioKey);
+  const payoutChain = payoutChainOf(status.sourceAccountId);
+  const entitlements =
+    phase === 'claim' ? await getMerklEntitlements(status) : [];
+  if (phase === 'claim' && !entitlements.length) {
+    // Nothing to claim: no need to read balances.
+    return {
+      status,
+      plan: planClaimPhase({
+        portfolioKey,
+        status,
+        entitlements,
+        merklChains: {},
+        chains,
+        balances: {},
+        payoutChain,
+      }),
+    };
+  }
   const balances = { ...(await getPrincipalBalances(status)) };
   const shareHoldings = await getShareHoldings(status);
   for (const [place, { valueUusd }] of Object.entries(shareHoldings)) {
     // What redeeming pays, rather than the vault's nominal asset value.
     balances[place] = valueUusd;
+  }
+  if (phase === 'claim') {
+    const merklChains = Object.fromEntries(
+      await Promise.all(
+        [...new Set(entitlements.map(e => e.chain))].map(
+          async chain => [chain, await getMerklRootState(chain)] as const,
+        ),
+      ),
+    );
+    return {
+      status,
+      plan: planClaimPhase({
+        portfolioKey,
+        status,
+        entitlements,
+        merklChains,
+        chains,
+        balances,
+        payoutChain,
+        lastExitAt: lastExitAt(portfolioKey),
+      }),
+    };
   }
   return {
     status,
@@ -491,13 +775,13 @@ const planPortfolio = async (
       markets,
       chains,
       usdcTokenIds,
-      payoutChain: payoutChainOf(status.sourceAccountId),
+      payoutChain,
       shareHoldings,
     }),
   };
 };
 
-const planAll = async () => {
+const planAll = async (phase: WindDownPhase) => {
   const [markets, chains] = await Promise.all([
     getMarkets(),
     getChainConditions(),
@@ -512,7 +796,7 @@ const planAll = async () => {
       continue;
     }
     try {
-      plans.push((await planPortfolio(key, markets, chains)).plan);
+      plans.push((await planPortfolio(phase, key, markets, chains)).plan);
     } catch (err) {
       const error = redact(err.message);
       console.warn(`⚠️ ${key}: ${error}`);
@@ -547,7 +831,11 @@ const checkLock = async (state: ToolState): Promise<number | undefined> => {
   const { inFlight } = state;
   if (!inFlight) return undefined;
   const release = (outcome: string) => {
-    state.history.push({ ...inFlight, outcome });
+    state.history.push({
+      ...inFlight,
+      outcome,
+      settledAt: new Date().toISOString(),
+    });
     delete state.inFlight;
     writeState(state);
   };
@@ -597,7 +885,7 @@ const checkLock = async (state: ToolState): Promise<number | undefined> => {
 
 const describePlan = (plan: PortfolioPhasePlan) => {
   const lines = [
-    `${plan.portfolioKey}: move ${formatUsd(plan.moveUusd)} in ${plan.steps.length} step(s)${plan.ready ? '' : ' (busy)'}; paid on ${plan.payoutChain ?? 'no EVM chain'}`,
+    `${plan.portfolioKey}: ${plan.type === 'claimRewards' ? 'claim' : 'move'} ${formatUsd(plan.moveUusd)} in ${plan.steps.length} step(s)${plan.ready ? '' : ' (busy)'}; paid on ${plan.payoutChain ?? 'no EVM chain'}`,
   ];
   for (const d of plan.decisions) {
     if (d.action === 'empty' || d.balanceUusd === 0n) continue;
@@ -605,7 +893,7 @@ const describePlan = (plan: PortfolioPhasePlan) => {
     const take =
       d.takeUusd !== undefined ? ` take ${formatUsd(d.takeUusd)}` : '';
     lines.push(
-      `  ${d.action.padEnd(11)} ${d.place.padEnd(24)} ${bal}${take}${d.reason ? ` (${d.reason})` : ''}`,
+      `  ${d.action.padEnd(11)} ${(d.token ? `${d.place} ${d.token}` : d.place).padEnd(24)} ${bal}${take}${d.reason ? ` (${d.reason})` : ''}`,
     );
   }
   for (const f of plan.flags) lines.push(`  ⚠️ ${f}`);
@@ -623,7 +911,7 @@ const describeChains = (chains: Record<string, ChainConditions>) =>
 // ----- commands -----
 
 const cmdReport = async (phase: WindDownPhase, json: boolean) => {
-  const { chains, plans, failed } = await planAll();
+  const { chains, plans, failed } = await planAll(phase);
   const now = new Date().toISOString();
   mkdirSync(stateDir, { recursive: true });
   const file = join(
@@ -665,7 +953,10 @@ const cmdReport = async (phase: WindDownPhase, json: boolean) => {
 };
 
 /** Plan only the given portfolio: nothing else needs replanning. */
-const pickTarget = async (target: `portfolio${number}`) => {
+const pickTarget = async (
+  phase: WindDownPhase,
+  target: `portfolio${number}`,
+) => {
   if (excludedKeys.has(target)) {
     console.log(`${target} is excluded by ${excludeVar}.`);
     return EXIT.refused;
@@ -677,7 +968,7 @@ const pickTarget = async (target: `portfolio${number}`) => {
   console.log(describeChains(chains));
   let plan: PortfolioPhasePlan;
   try {
-    ({ plan } = await planPortfolio(target, markets, chains));
+    ({ plan } = await planPortfolio(phase, target, markets, chains));
   } catch (err) {
     console.log(`Could not plan ${target}: ${redact(err.message)}`);
     return EXIT.refused;
@@ -691,7 +982,7 @@ const pickTarget = async (target: `portfolio${number}`) => {
 
 /** Plan every portfolio and pick the smallest ready one. */
 const pickSmallest = async (phase: WindDownPhase) => {
-  const { chains, plans, failed } = await planAll();
+  const { chains, plans, failed } = await planAll(phase);
   console.log(describeChains(chains));
   // Smallest first, so that problems show up on small amounts.
   const candidates = plans
@@ -706,23 +997,24 @@ const pickSmallest = async (phase: WindDownPhase) => {
       );
       return EXIT.refused;
     }
-    // Anything still to take, including exits on busy portfolios.
+    // Anything still to take, including on busy portfolios.
     const remaining = plans.filter(p =>
       p.decisions.some(
         d =>
           d.action === 'exit' ||
           d.action === 'chunk' ||
+          d.action === 'claim' ||
           d.action === 'deferred',
       ),
     );
     if (remaining.length) {
       const busy = remaining.filter(p => !p.ready).map(p => p.portfolioKey);
       console.log(
-        `Nothing can be sent now; ${remaining.length} portfolio(s) still have positions to exit${busy.length ? `, busy: ${busy.join(', ')}` : ''}. Run report.`,
+        `Nothing can be sent now; ${remaining.length} portfolio(s) still have something to ${phase}${busy.length ? `, busy: ${busy.join(', ')}` : ''}. Run report.`,
       );
       return EXIT.waiting;
     }
-    console.log(`Phase ${phase} complete: no positions left to exit.`);
+    console.log(`Phase ${phase} complete: nothing left to ${phase}.`);
     return EXIT.done;
   }
   return {
@@ -739,7 +1031,7 @@ const cmdNext = async (phase: WindDownPhase, only?: string) => {
 
   const target = only && (/^\d+$/.test(only) ? `portfolio${only}` : only);
   const picked = target
-    ? await pickTarget(target as `portfolio${number}`)
+    ? await pickTarget(phase, target as `portfolio${number}`)
     : await pickSmallest(phase);
   if (typeof picked === 'number') return picked;
   const { plan, chains, othersReady } = picked;
@@ -821,6 +1113,7 @@ const cmdSubmit = async (
     getChainConditions(),
   ]);
   const { plan: fresh } = await planPortfolio(
+    submission.phase,
     confirmed.portfolioKey,
     markets,
     chains,
@@ -846,6 +1139,8 @@ const cmdSubmit = async (
     balances: {},
     instrumentTvls: {},
     holdings: fresh.holdings,
+    // The claim steps select these by index.
+    ...(fresh.merklClaims && { merklClaims: fresh.merklClaims }),
   };
   // Independent exits run in parallel (see PortfolioPhasePlan.order).
   const plan = fresh.order ? { flow: steps, order: fresh.order } : steps;
