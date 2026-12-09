@@ -14,10 +14,10 @@ import type { PlainStep, PortfolioPhasePlan } from './exit-phase.ts';
 /**
  * The wind-down phases, run across all portfolios one after the other:
  * `exit` takes every exitable position into the chain accounts, then `claim`
- * claims Merkl rewards into them. Reward swaps and payouts to owners come
- * later.
+ * claims Merkl rewards into them, `swap` swaps the reward tokens to USDC, and
+ * `withdraw` pays the USDC out to EVM owners.
  */
-export const WIND_DOWN_PHASES = ['exit', 'claim', 'swap'] as const;
+export const WIND_DOWN_PHASES = ['exit', 'claim', 'swap', 'withdraw'] as const;
 export type WindDownPhase = (typeof WIND_DOWN_PHASES)[number];
 
 export const SUBMISSION_VERSION = 1;
@@ -45,7 +45,19 @@ export type Submission = {
   maxStepGasUusd?: bigint;
   /** For swaps: the tolerance from the reference price, if not the default. */
   maxPriceGapBps?: number;
+  /** For payouts: pay out even though non-cash holdings remain. */
+  allowNonCash?: true;
 };
+
+/**
+ * The chains whose gas a step spends: those of its account places (`@X`) and
+ * owner places (`-X`). An instrument is exited through the account on its
+ * chain, so the account names that chain too.
+ */
+export const stepChains = ({ src, dest }: PlainStep) =>
+  [src, dest].flatMap(p =>
+    p.startsWith('@') || p.startsWith('-') ? [p.slice(1)] : [],
+  );
 
 const BIGINT_TAG = '$bigint';
 
@@ -78,9 +90,10 @@ export const digestOf = (submission: Submission): string =>
     .digest('hex')
     .slice(0, 16);
 
-const stepKind = ({ withdraw, claimRewards, swap }: PlainStep) => {
+const stepKind = ({ withdraw, claimRewards, swap, detail }: PlainStep) => {
   if (claimRewards) return `claim ${claimRewards.protocol}`;
   if (swap) return `swap ${swap.provider}`;
+  if (detail?.cctpVersion) return `cctpV${detail.cctpVersion}`;
   return !withdraw ? 'exact' : 'max' in withdraw ? 'max' : 'shares';
 };
 

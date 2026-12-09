@@ -10,7 +10,8 @@
  * Phases run across all portfolios one after the other: `exit` takes every
  * exitable position (Aave, Compound, Morpho) into the account on its own
  * chain, then `claim` claims the accounts' Merkl rewards, then `swap` swaps
- * the reward tokens to USDC through 1inch; one flow per portfolio.
+ * the reward tokens to USDC through 1inch, then `withdraw` pays the USDC out
+ * to EVM owners; one flow per portfolio.
  * - `next`: if no wind-down flow is running, plan the next portfolio from live
  *   data and write a submission file, with its digest and flags.
  * - `submit <file> --confirm <digest>`: plan the portfolio again, check that
@@ -30,6 +31,8 @@
  * AGORIC_NET (default main), YDS_URL (default per instance), STATE_DIR,
  * EXCLUDE_PORTFOLIOS_YMAX0 / EXCLUDE_PORTFOLIOS_YMAX1 (comma-separated ids to
  * leave alone, except in the reward phases).
+ * The withdraw phase also reads ONE_INCH_KEY and CoinGecko, to tell which
+ * reward tokens are left.
  */
 import '@endo/init/pre-remoting.js';
 import '../src/shims.cjs';
@@ -59,6 +62,7 @@ import {
   CaipChainIds,
   UsdcTokenIds,
 } from '@agoric/portfolio-api/src/constants.js';
+import { PROD_NETWORK } from '@agoric/portfolio-api/src/network/prod-network.js';
 import { axelarConfig } from '@aglocal/portfolio-deploy/src/axelar-configs.js';
 import type { PortfolioPlanner } from '@aglocal/portfolio-contract/src/planner.exo.ts';
 
@@ -105,6 +109,7 @@ import {
   type RewardTokenBalance,
   type SwapQuote,
 } from '../src/wind-down-tool/swap-phase.ts';
+import { planWithdrawPhase } from '../src/wind-down-tool/withdraw-phase.ts';
 import {
   judgeActivity,
   type ActivityLookup,
@@ -120,6 +125,7 @@ import {
   stringifyCanonical,
   SUBMISSION_MAX_AGE_MS,
   SUBMISSION_VERSION,
+  stepChains,
   WIND_DOWN_PHASES,
   type WindDownPhase,
   type Submission,
@@ -154,7 +160,7 @@ const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
 
   report [--phase <p>] [--json]        plan every portfolio (read-only)
   next [--phase <p>] [--portfolio <id> [--dust-override [--max-step-gas <usd>]]
-       [--slippage-override <bps>]]
+       [--slippage-override <bps>] [--allow-non-cash]]
                                        write the next submission file
                                        (the smallest ready one, or <id>);
                                        --dust-override, for testing, acts
@@ -165,7 +171,10 @@ const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
                                        --slippage-override, for testing
                                        swaps, accepts a 1inch quote up to
                                        <bps> below the reference price
-                                       (default 200, at most 9000)
+                                       (default 200, at most 9000);
+                                       --allow-non-cash pays out a
+                                       portfolio that still holds
+                                       positions or reward tokens
   submit <file> --confirm <digest> [--dry-run]
   status                               show the flow in flight
   ack-failure                          clear a failed or unknown submission
@@ -176,7 +185,11 @@ Phases (--phase, for report and next; submit reads it from the file):
   claim claim the Merkl rewards of every EVM account that are worth it,
         once the distributor's root includes them
   swap  swap the reward tokens the accounts hold to USDC through 1inch,
-        within 2% of their CoinGecko price`;
+        within 2% of their CoinGecko price
+  withdraw
+        pay the USDC in the EVM accounts out to the EVM owner, on the chain
+        the portfolio was opened from, moving other chains' USDC there by
+        CCTPv2 in the same flow; Agoric and Noble USDC is only reported`;
 
 // ----- environment (ambient authority stays in this entrypoint) -----
 
@@ -1001,6 +1014,44 @@ const getSwapQuotes = async (
   return quotes;
 };
 
+// ----- payouts (withdraw phase) -----
+
+/** The CCTPv2 link minimum between two EVM chains, if they are linked. */
+const cctpV2Min = (src: string, dest: string) => {
+  const link = PROD_NETWORK.links.find(
+    l =>
+      l.transfer === 'cctpV2' && l.src === `@${src}` && l.dest === `@${dest}`,
+  );
+  return link ? (link.min ?? 0n) : undefined;
+};
+
+const toUusd = (usdc: number | undefined) =>
+  Number.isFinite(usdc) && usdc! > 0 ? BigInt(Math.round(usdc! * 1e6)) : 0n;
+
+/**
+ * The portfolio's balances as YDS last saw them, in uusd: only for what the
+ * tool doesn't read on chain (Agoric and Noble accounts, non-EVM positions).
+ */
+const getYdsSnapshot = async (portfolioKey: string) => {
+  const { data } = await getJson<{
+    data: {
+      latestSnapshot?: {
+        balances?: {
+          positions?: Record<string, number>;
+          accounts?: Record<string, number>;
+        };
+      };
+    };
+  }>(`portfolios/${portfolioKey}`);
+  const { positions = {}, accounts = {} } = data.latestSnapshot?.balances ?? {};
+  const mapValues = (r: Record<string, number>) =>
+    Object.fromEntries(Object.entries(r).map(([k, v]) => [k, toUusd(v)]));
+  return {
+    positions: mapValues(positions) as Record<string, bigint | undefined>,
+    accounts: mapValues(accounts) as Record<string, bigint | undefined>,
+  };
+};
+
 /** When the tool last sent an exit of the portfolio that completed. */
 const lastExitAt = (portfolioKey: string) => {
   const times = readState()
@@ -1021,9 +1072,49 @@ const planPortfolio = async (
   chains: Record<string, ChainConditions>,
   thresholds: WindDownThresholds = DEFAULT_THRESHOLDS,
   maxPriceGapBps: number = MAX_PRICE_GAP_BPS,
+  { allowNonCash = false }: { allowNonCash?: boolean } = {},
 ) => {
   const status = await readPortfolioStatus(portfolioKey);
   const payoutChain = payoutChainOf(status.sourceAccountId);
+  if (phase === 'withdraw') {
+    const [onChain, shareHoldings, snapshot, rewardTokens] = await Promise.all([
+      getPrincipalBalances(status),
+      getShareHoldings(status),
+      getYdsSnapshot(portfolioKey),
+      getRewardTokenBalances(status),
+    ]);
+    const balances: Record<string, bigint | undefined> = { ...onChain };
+    for (const [place, { valueUusd }] of Object.entries(shareHoldings)) {
+      balances[place] = valueUusd;
+    }
+    // Positions not read on chain (e.g. on Noble): as YDS last saw them.
+    for (const place of status.positionKeys) {
+      if (balances[place] === undefined) {
+        balances[place] = snapshot.positions[place];
+      }
+    }
+    const cosmosCash = Object.fromEntries(
+      (['agoric', 'noble'] as const).flatMap(chain => {
+        const uusd = snapshot.accounts[chain];
+        return uusd ? [[`@${chain}`, uusd] as const] : [];
+      }),
+    );
+    return {
+      status,
+      plan: planWithdrawPhase({
+        portfolioKey,
+        status,
+        balances,
+        rewardTokens,
+        cosmosCash,
+        chains,
+        payoutChain,
+        cctpV2Min,
+        thresholds,
+        allowNonCash,
+      }),
+    };
+  }
   if (phase === 'swap') {
     const tokens = await getRewardTokenBalances(status);
     const held = tokens.some(t => t.amount > 0n);
@@ -1218,10 +1309,11 @@ const checkLock = async (state: ToolState): Promise<number | undefined> => {
 
 const describePlan = (plan: PortfolioPhasePlan) => {
   const lines = [
-    `${plan.portfolioKey}: ${plan.oneInchSwaps ? 'swap' : plan.type === 'claimRewards' ? 'claim' : 'move'} ${formatUsd(plan.moveUusd)} in ${plan.steps.length} step(s)${plan.ready ? '' : ' (busy)'}; paid on ${plan.payoutChain ?? 'no EVM chain'}`,
+    `${plan.portfolioKey}: ${plan.type === 'withdraw' ? 'pay out' : plan.oneInchSwaps ? 'swap' : plan.type === 'claimRewards' ? 'claim' : 'move'} ${formatUsd(plan.moveUusd)} in ${plan.steps.length} step(s)${plan.ready ? '' : ' (busy)'}; paid on ${plan.payoutChain ?? 'no EVM chain'}`,
   ];
   for (const d of plan.decisions) {
-    if (d.action === 'empty' || d.balanceUusd === 0n) continue;
+    if (d.action === 'empty') continue;
+    if (d.balanceUusd === 0n && d.takeUusd === undefined) continue;
     const bal = d.balanceUusd === undefined ? '?' : formatUsd(d.balanceUusd);
     const take =
       d.takeUusd !== undefined ? ` take ${formatUsd(d.takeUusd)}` : '';
@@ -1295,7 +1387,7 @@ const overrideGasProblems = (
   chains: Record<string, ChainConditions>,
   maxStepGasUusd = MAX_OVERRIDE_STEP_GAS_UUSD,
 ) =>
-  [...new Set(plan.steps.map(s => s.dest.slice(1)))].flatMap(chain => {
+  [...new Set(plan.steps.flatMap(stepChains))].flatMap(chain => {
     const cost = chains[chain]?.stepGasUusd;
     return cost !== undefined && cost <= maxStepGasUusd
       ? []
@@ -1320,6 +1412,7 @@ const pickTarget = async (
   dustOverride: boolean,
   maxStepGasUusd?: bigint,
   maxPriceGapBps?: number,
+  allowNonCash = false,
 ) => {
   if (isExcluded(phase, target)) {
     console.log(`${target} is excluded by ${excludeVar}.`);
@@ -1339,6 +1432,7 @@ const pickTarget = async (
       chains,
       dustOverride ? DUST_OVERRIDE_THRESHOLDS : DEFAULT_THRESHOLDS,
       maxPriceGapBps,
+      { allowNonCash },
     ));
   } catch (err) {
     console.log(`Could not plan ${target}: ${redact(err.message)}`);
@@ -1371,6 +1465,15 @@ const pickTarget = async (
       ],
     });
   }
+  if (allowNonCash) {
+    plan = harden({
+      ...plan,
+      flags: [
+        ...plan.flags,
+        'non-cash override: pays out although positions or reward tokens remain',
+      ],
+    });
+  }
   return { plan, chains, othersReady: undefined };
 };
 
@@ -1399,6 +1502,8 @@ const pickSmallest = async (phase: WindDownPhase) => {
           d.action === 'chunk' ||
           d.action === 'claim' ||
           d.action === 'swap' ||
+          d.action === 'transfer' ||
+          d.action === 'payout' ||
           d.action === 'deferred',
       ),
     );
@@ -1425,7 +1530,14 @@ const cmdNext = async (
   dustOverride: boolean,
   maxStepGas: string | undefined,
   slippageOverride: string | undefined,
+  allowNonCash: boolean,
 ) => {
+  if (allowNonCash && (phase !== 'withdraw' || !only)) {
+    console.log(
+      '--allow-non-cash applies to the withdraw phase, with --portfolio.',
+    );
+    return EXIT.error;
+  }
   if (dustOverride && !only) {
     console.log('--dust-override needs --portfolio: one portfolio at a time.');
     return EXIT.error;
@@ -1476,12 +1588,13 @@ const cmdNext = async (
         dustOverride,
         maxStepGasUusd,
         maxPriceGapBps,
+        allowNonCash,
       )
     : await pickSmallest(phase);
   if (typeof picked === 'number') return picked;
   const { plan, chains, othersReady } = picked;
   const gas = Object.fromEntries(
-    [...new Set(plan.steps.map(s => s.dest.slice(1)))].map(chain => [
+    [...new Set(plan.steps.flatMap(stepChains))].map(chain => [
       chain,
       {
         currentWei: chains[chain].gas.currentWei,
@@ -1499,6 +1612,7 @@ const cmdNext = async (
     ...(dustOverride && { dustOverride: true as const }),
     ...(maxStepGasUusd !== undefined && { maxStepGasUusd }),
     ...(maxPriceGapBps !== undefined && { maxPriceGapBps }),
+    ...(allowNonCash && { allowNonCash: true as const }),
   };
   const digest = digestOf(submission);
   const dir = join(stateDir, 'submissions');
@@ -1567,6 +1681,7 @@ const cmdSubmit = async (
     chains,
     submission.dustOverride ? DUST_OVERRIDE_THRESHOLDS : DEFAULT_THRESHOLDS,
     submission.maxPriceGapBps,
+    { allowNonCash: submission.allowNonCash === true },
   );
   const problems = [
     ...compareWithConfirmed(confirmed, fresh),
@@ -1761,6 +1876,7 @@ const { positionals, values } = parseArgs({
     'dust-override': { type: 'boolean' },
     'max-step-gas': { type: 'string' },
     'slippage-override': { type: 'string' },
+    'allow-non-cash': { type: 'boolean' },
     phase: { type: 'string', default: 'exit' },
   },
 });
@@ -1783,6 +1899,7 @@ const run = async (): Promise<number> => {
         !!values['dust-override'],
         values['max-step-gas'],
         values['slippage-override'],
+        !!values['allow-non-cash'],
       );
     case 'submit':
       if (rest.length !== 1) break;

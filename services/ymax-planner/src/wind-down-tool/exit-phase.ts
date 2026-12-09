@@ -130,6 +130,8 @@ export type PositionAction =
   | 'chunk'
   | 'claim'
   | 'swap'
+  | 'transfer'
+  | 'payout'
   | 'dust'
   | 'deferred'
   | 'report-only'
@@ -167,6 +169,8 @@ export type PlainStep = {
    * its `minAmountOut`.
    */
   swap?: { provider: '1inch'; index: number };
+  /** `{ cctpVersion: 2n }` marks a CCTPv2 transfer between EVM chains. */
+  detail?: { cctpVersion: bigint };
 };
 
 /**
@@ -224,7 +228,7 @@ export const MAX_MINIMUM_BEARING_SHARES = 10n ** 27n;
 export type PortfolioPhasePlan = {
   portfolioKey: `portfolio${number}`;
   portfolioId: number;
-  type: 'rebalance' | 'claimRewards';
+  type: 'rebalance' | 'claimRewards' | 'withdraw';
   syncState: { policyVersion: number; rebalanceCount: number };
   /** The chain the owner is paid on, if known. */
   payoutChain?: string;

@@ -1,0 +1,300 @@
+/** @file tests for the wind-down tool's payout (withdraw) phase (AGO-1813) */
+import test from 'ava';
+
+import {
+  BLD_PER_STEP_UBLD,
+  DUST_OVERRIDE_THRESHOLDS,
+  type ChainConditions,
+} from '../src/wind-down-tool/exit-phase.ts';
+import { checkGas } from '../src/wind-down-tool/gas-gate.ts';
+import {
+  compareWithConfirmed,
+  stepChains,
+} from '../src/wind-down-tool/submission.ts';
+import {
+  planWithdrawPhase,
+  type WithdrawPlanArgs,
+} from '../src/wind-down-tool/withdraw-phase.ts';
+
+const usd = (x: number) => BigInt(Math.round(x * 1e6));
+
+const okChain = (stepGasUsd = 0.02): ChainConditions => ({
+  gas: checkGas('Ethereum', 150_000_000n),
+  stepGasUusd: usd(stepGasUsd),
+});
+const spikedChain = (stepGasUsd = 0.02): ChainConditions => ({
+  gas: checkGas('Ethereum', 10n ** 12n),
+  stepGasUusd: usd(stepGasUsd),
+});
+
+const OWNER = '0x1111111111111111111111111111111111111111';
+const status = (
+  extra: Partial<WithdrawPlanArgs['status']> = {},
+): WithdrawPlanArgs['status'] => ({
+  positionKeys: [],
+  policyVersion: 3,
+  rebalanceCount: 7,
+  sourceAccountId: `eip155:42161:${OWNER}`,
+  flowsRunning: {},
+  accountIdByChain: {},
+  ...extra,
+});
+
+const cctpV2Min = (src: string, dest: string) =>
+  src === dest || src === 'Avalanche' ? undefined : usd(1);
+
+const plan = (args: Partial<WithdrawPlanArgs> = {}) =>
+  planWithdrawPhase({
+    portfolioKey: 'portfolio42',
+    status: status(),
+    balances: {},
+    rewardTokens: [],
+    cosmosCash: {},
+    chains: {
+      Arbitrum: okChain(),
+      Base: okChain(),
+      Ethereum: okChain(0.5),
+      Optimism: okChain(0.5),
+      Avalanche: okChain(),
+    },
+    payoutChain: 'Arbitrum',
+    cctpV2Min,
+    ...args,
+  });
+
+test('pays out the payout chain account alone', t => {
+  const p = plan({ balances: { '@Arbitrum': usd(50), '@Base': 0n } });
+  t.is(p.type, 'withdraw');
+  t.deepEqual(p.syncState, { policyVersion: 3, rebalanceCount: 7 });
+  t.deepEqual(p.steps, [
+    {
+      src: '@Arbitrum',
+      dest: '-Arbitrum',
+      amount: usd(50),
+      fee: BLD_PER_STEP_UBLD,
+    },
+  ]);
+  t.is(p.order, undefined);
+  t.is(p.moveUusd, usd(50));
+  t.true(p.ready);
+});
+
+test('moves other chains by CCTPv2, then pays out the total', t => {
+  const p = plan({
+    balances: {
+      '@Arbitrum': usd(50),
+      '@Base': usd(20),
+      // dust: under $1 on a chain that is not the payout chain
+      '@Ethereum': usd(0.9),
+      // dust: under 10x a $0.50 transfer
+      '@Optimism': usd(3),
+      // no CCTPv2 route
+      '@Avalanche': usd(4),
+    },
+  });
+  t.deepEqual(p.steps, [
+    {
+      src: '@Base',
+      dest: '@Arbitrum',
+      amount: usd(20),
+      fee: BLD_PER_STEP_UBLD,
+      detail: { cctpVersion: 2n },
+    },
+    {
+      src: '@Arbitrum',
+      dest: '-Arbitrum',
+      amount: usd(70),
+      fee: BLD_PER_STEP_UBLD,
+    },
+  ]);
+  t.deepEqual(p.order, [[1, [0]]]);
+  t.is(p.moveUusd, usd(70));
+  const action = (place: string) =>
+    p.decisions.find(d => d.place === place)?.action;
+  t.is(action('@Base'), 'transfer');
+  t.is(action('@Arbitrum'), 'payout');
+  t.is(action('@Ethereum'), 'dust');
+  t.is(action('@Optimism'), 'dust');
+  t.is(action('@Avalanche'), 'report-only');
+  t.true(p.flags.some(f => f.includes('CCTPv2 transfers from Base')));
+  t.deepEqual(stepChains(p.steps[0]), ['Base', 'Arbitrum']);
+  t.deepEqual(stepChains(p.steps[1]), ['Arbitrum', 'Arbitrum']);
+});
+
+test('a chain with positions still counts toward its total', t => {
+  // $2 of cash alone is under the $2.40 chain minimum, but the chain holds more.
+  const p = plan({
+    balances: { '@Base': usd(2), Aave_Base: usd(0.5) },
+    status: status({ positionKeys: ['Aave_Base'] }),
+    allowNonCash: true,
+    thresholds: { ...DUST_OVERRIDE_THRESHOLDS, minChainUusd: usd(2.4) },
+  });
+  t.deepEqual(
+    p.steps.map(s => `${s.src}->${s.dest} ${s.amount}`),
+    [`@Base->@Arbitrum ${usd(2)}`, `@Arbitrum->-Arbitrum ${usd(2)}`],
+  );
+});
+
+test('holds back a payout while non-cash holdings remain', t => {
+  const args: Partial<WithdrawPlanArgs> = {
+    status: status({
+      positionKeys: ['Aave_Arbitrum', 'Compound_Base', 'USDN'],
+    }),
+    balances: {
+      '@Arbitrum': usd(50),
+      Aave_Arbitrum: usd(5),
+      // dust positions don't count
+      Compound_Base: 50n,
+      // unread positions do
+      USDN: undefined,
+    },
+  };
+  const held = plan(args);
+  t.deepEqual(held.steps, []);
+  const payout = held.decisions.find(d => d.place === '@Arbitrum');
+  t.is(payout?.action, 'deferred');
+  t.regex(payout?.reason ?? '', /--allow-non-cash/);
+  t.deepEqual(
+    held.decisions
+      .filter(d => d.reason?.endsWith('not cash'))
+      .map(d => d.place),
+    ['Aave_Arbitrum', 'USDN'],
+  );
+
+  const allowed = plan({ ...args, allowNonCash: true });
+  t.is(allowed.steps.length, 1);
+  t.true(
+    allowed.flags.some(
+      f => f.startsWith('non-cash holdings remain') && f.includes('USDN ?'),
+    ),
+  );
+});
+
+test('reward tokens left unswapped hold back a payout', t => {
+  const token = {
+    chain: 'Ethereum',
+    tokenId: '0x365AccFCa291e7D3914637ABf1F7635dB165Bb09' as const,
+    symbol: 'FXN',
+    decimals: 18,
+    amount: 10n ** 18n,
+  };
+  const balances = { '@Arbitrum': usd(50) };
+  t.deepEqual(
+    plan({ balances, rewardTokens: [{ ...token, referenceUusd: usd(11) }] })
+      .steps,
+    [],
+  );
+  // unpriced: still not cash
+  t.deepEqual(plan({ balances, rewardTokens: [token] }).steps, []);
+  // worth less than the dust epsilon: ignored
+  t.is(
+    plan({ balances, rewardTokens: [{ ...token, referenceUusd: 10n }] }).steps
+      .length,
+    1,
+  );
+  // nothing held
+  t.is(
+    plan({ balances, rewardTokens: [{ ...token, amount: 0n }] }).steps.length,
+    1,
+  );
+});
+
+test('waits for gas anywhere the flow would act', t => {
+  const balances = { '@Arbitrum': usd(50), '@Base': usd(20) };
+  const baseSpiked = plan({
+    balances,
+    chains: { Arbitrum: okChain(), Base: spikedChain() },
+  });
+  t.deepEqual(baseSpiked.steps, []);
+  t.is(
+    baseSpiked.decisions.find(d => d.place === '@Arbitrum')?.action,
+    'deferred',
+  );
+  const payoutSpiked = plan({
+    balances,
+    chains: { Arbitrum: spikedChain(), Base: okChain() },
+  });
+  t.deepEqual(payoutSpiked.steps, []);
+  // A chain whose cash is dust anyway doesn't hold the payout back.
+  const dustSpiked = plan({
+    balances: { '@Arbitrum': usd(50), '@Base': usd(0.1) },
+    chains: { Arbitrum: okChain(), Base: spikedChain() },
+  });
+  t.is(dustSpiked.steps.length, 1);
+});
+
+test('a small payout is dust', t => {
+  const p = plan({
+    balances: { '@Arbitrum': usd(0.15) },
+    chains: { Arbitrum: okChain() },
+  });
+  t.deepEqual(p.steps, []);
+  t.is(p.decisions[0].action, 'dust');
+  t.is(
+    plan({
+      balances: { '@Arbitrum': usd(0.15) },
+      chains: { Arbitrum: okChain() },
+      thresholds: DUST_OVERRIDE_THRESHOLDS,
+    }).steps.length,
+    1,
+  );
+});
+
+test('a transfer alone makes a payout', t => {
+  const p = plan({ balances: { '@Arbitrum': 0n, '@Base': usd(20) } });
+  t.deepEqual(
+    p.steps.map(s => `${s.src}->${s.dest} ${s.amount}`),
+    [`@Base->@Arbitrum ${usd(20)}`, `@Arbitrum->-Arbitrum ${usd(20)}`],
+  );
+  t.is(p.decisions.find(d => d.place === '@Arbitrum')?.takeUusd, usd(20));
+});
+
+test('cosmos cash and cosmos owners are only reported', t => {
+  const withCosmosCash = plan({
+    balances: { '@Arbitrum': usd(50) },
+    cosmosCash: { '@noble': usd(3) },
+  });
+  t.is(withCosmosCash.steps.length, 1);
+  t.true(withCosmosCash.flags.some(f => f.startsWith('@noble cash')));
+
+  const cosmosOwned = plan({
+    status: status({ sourceAccountId: undefined }),
+    payoutChain: undefined,
+    balances: { '@Arbitrum': usd(50) },
+  });
+  t.deepEqual(cosmosOwned.steps, []);
+  t.is(cosmosOwned.decisions[0].action, 'report-only');
+});
+
+test('a running flow makes the portfolio busy', t => {
+  const p = plan({
+    status: status({ flowsRunning: { flow3: {} } }),
+    balances: { '@Arbitrum': usd(50) },
+  });
+  t.false(p.ready);
+  t.true(p.flags.some(f => f.startsWith('flows running')));
+});
+
+test('compareWithConfirmed tells a CCTPv2 transfer from a plain move', t => {
+  const balances = { '@Arbitrum': usd(50), '@Base': usd(20) };
+  const confirmed = plan({ balances });
+  t.deepEqual(
+    compareWithConfirmed(
+      confirmed,
+      plan({ balances: { ...balances, '@Arbitrum': usd(50.1) } }),
+    ),
+    [],
+  );
+  const plain = {
+    ...confirmed,
+    steps: confirmed.steps.map(({ detail: _d, ...s }) => s),
+  };
+  t.regex(compareWithConfirmed(plain, confirmed).join(), /steps changed/);
+  t.regex(
+    compareWithConfirmed(
+      confirmed,
+      plan({ balances: { '@Arbitrum': usd(50) } }),
+    ).join(),
+    /steps changed/,
+  );
+});
