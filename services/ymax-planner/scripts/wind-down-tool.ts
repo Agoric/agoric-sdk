@@ -788,6 +788,48 @@ const coinGeckoApis: CoinGeckoApi[] = [
 ];
 let lastCoinGeckoAt = 0;
 const coinGeckoPrices = new Map<string, Promise<number>>();
+
+/**
+ * Prices are also kept on disk for a while, shared by `report`, `next` and
+ * `submit`, since the keyless API is slow. Only a price, or CoinGecko saying
+ * it has none, is kept; a price is used only while it is also younger than
+ * MAX_PRICE_AGE_MS by CoinGecko's own timestamp.
+ */
+const PRICE_CACHE_TTL_MS = 10 * 60 * 1000;
+const priceCachePath = join(stateDir, 'coingecko-prices.json');
+type CachedPrice = { fetchedAt: number } & (
+  | { usd: number; lastUpdatedAt: number }
+  | { error: string }
+);
+const readPriceCache = (): Record<string, CachedPrice> => {
+  try {
+    return JSON.parse(readFileSync(priceCachePath, 'utf8'));
+  } catch {
+    return {};
+  }
+};
+const cachePrice = (key: string, entry: CachedPrice) => {
+  const now = Date.now();
+  const cache = Object.fromEntries(
+    Object.entries(readPriceCache()).filter(
+      ([_k, e]) => now - e.fetchedAt < PRICE_CACHE_TTL_MS,
+    ),
+  );
+  cache[key] = entry;
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(priceCachePath, `${JSON.stringify(cache, null, 2)}\n`);
+};
+/** A cached price (or why there is none), if still fresh enough. */
+const cachedPrice = (key: string): number | Error | undefined => {
+  const entry = readPriceCache()[key];
+  const now = Date.now();
+  if (!entry || !(now - entry.fetchedAt < PRICE_CACHE_TTL_MS)) {
+    return undefined;
+  }
+  if ('error' in entry) return Error(entry.error);
+  return now - entry.lastUpdatedAt <= MAX_PRICE_AGE_MS ? entry.usd : undefined;
+};
+
 /**
  * The USD price of one whole `token` on `chain`, per CoinGecko: a reference
  * independent of 1inch. Tries each API in turn, keeping the first that works.
@@ -796,6 +838,9 @@ const getReferencePrice = (chain: string, token: string): Promise<number> => {
   const key = swapKey(chain, token);
   if (!coinGeckoPrices.has(key)) {
     const read = async () => {
+      const cached = cachedPrice(key);
+      if (cached instanceof Error) throw cached;
+      if (cached !== undefined) return cached;
       const platform = COINGECKO_PLATFORMS[chain];
       if (!platform) throw Error(`no CoinGecko platform for ${chain}`);
       const path = `/simple/token_price/${platform}?contract_addresses=${token}&vs_currencies=usd&include_last_updated_at=true`;
@@ -811,14 +856,22 @@ const getReferencePrice = (chain: string, token: string): Promise<number> => {
         if (resp.ok) {
           const entry = body[token.toLowerCase()];
           if (typeof entry?.usd !== 'number') {
-            throw Error('CoinGecko has no price for it');
+            const error = 'CoinGecko has no price for it';
+            cachePrice(key, { fetchedAt: Date.now(), error });
+            throw Error(error);
           }
-          const age = Date.now() - entry.last_updated_at * 1000;
+          const lastUpdatedAt = entry.last_updated_at * 1000;
+          const age = Date.now() - lastUpdatedAt;
           if (!(age <= MAX_PRICE_AGE_MS)) {
             throw Error(
               `CoinGecko price is ${Math.round(age / 60_000)} min old`,
             );
           }
+          cachePrice(key, {
+            fetchedAt: Date.now(),
+            usd: entry.usd,
+            lastUpdatedAt,
+          });
           return entry.usd as number;
         }
         // 401/403, or an error code saying the key is the wrong kind or
