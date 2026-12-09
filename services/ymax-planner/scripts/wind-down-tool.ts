@@ -66,6 +66,7 @@ import { PROD_NETWORK } from '@agoric/portfolio-api/src/network/prod-network.js'
 import { axelarConfig } from '@aglocal/portfolio-deploy/src/axelar-configs.js';
 import type { PortfolioPlanner } from '@aglocal/portfolio-contract/src/planner.exo.ts';
 
+import { makeConcurrencyLimiter } from '../src/concurrency-limiter.ts';
 import { getErc20Balances, getPoolTokenAddresses } from '../src/evm-utils.ts';
 import type { EvmChain } from '../src/pending-tx-manager.ts';
 import { getEvmRpcMap } from '../src/support.ts';
@@ -276,6 +277,24 @@ const writeState = (state: ToolState) => {
 
 const bigintMax = (a: bigint, b: bigint) => (a > b ? a : b);
 
+/**
+ * Space calls to a rate-limited API at least `ms` apart, also when
+ * portfolios are planned concurrently: each caller reserves the next slot
+ * before waiting for it.
+ */
+const makeSpacer = (ms: number) => {
+  let nextAt = 0;
+  return async () => {
+    const now = Date.now();
+    const at = Math.max(now, nextAt);
+    nextAt = at + ms;
+    if (at > now) await delay(at - now);
+  };
+};
+
+/** How many portfolios to plan at once in `report` and `next`. */
+const PLAN_CONCURRENCY = 8;
+
 const delay = (ms: number) =>
   new Promise<void>(resolve => setTimeout(resolve, ms));
 const networkConfig = await fetchEnvNetworkConfig({
@@ -285,13 +304,26 @@ const networkConfig = await fetchEnvNetworkConfig({
 const walletUtils = await makeSmartWalletKit({ fetch, delay }, networkConfig);
 const portfoliosPath = `${contract}.portfolios`;
 
-const readPortfolioStatus = (key: string) =>
-  walletUtils.readPublished(`${portfoliosPath}.${key}` as any) as Promise<
-    PortfolioStatusView & {
-      accountIdByChain: Record<string, string>;
-      flowCount: number;
+/** The Agoric RPC node rate-limits vstorage queries. */
+const VSTORAGE_SPACING_MS = 100;
+const vstorageSlot = makeSpacer(VSTORAGE_SPACING_MS);
+
+const readPortfolioStatus = async (key: string) => {
+  for (let attempt = 1; ; attempt += 1) {
+    await vstorageSlot();
+    try {
+      return (await walletUtils.readPublished(
+        `${portfoliosPath}.${key}` as any,
+      )) as PortfolioStatusView & {
+        accountIdByChain: Record<string, string>;
+        flowCount: number;
+      };
+    } catch (err) {
+      if (attempt >= 5 || !/HTTP 429/.test(String(err?.message))) throw err;
+      await delay(2_000 * attempt);
     }
-  >;
+  }
+};
 
 const listPortfolioKeys = async (): Promise<`portfolio${number}`[]> => {
   const keys: string[] = await walletUtils.vstorage.keys(
@@ -619,7 +651,7 @@ const getMerklToken = (id: string) => {
   return merklTokens.get(id)!;
 };
 
-let lastOneInchAt = 0;
+const oneInchSlot = makeSpacer(ONE_INCH_SPACING_MS);
 /** What `amount` of `token` would swap for in USDC on `chain`, per 1inch. */
 const quoteInUsdc = async (
   chain: string,
@@ -630,9 +662,7 @@ const quoteInUsdc = async (
   const chainId = chainIds[chain].split(':')[1];
   const url = `${ONE_INCH_API}/${chainId}/quote?src=${token}&dst=${usdcTokenIds[chain]}&amount=${amount}`;
   for (let attempt = 1; ; attempt += 1) {
-    const wait = lastOneInchAt + ONE_INCH_SPACING_MS - Date.now();
-    if (wait > 0) await delay(wait);
-    lastOneInchAt = Date.now();
+    await oneInchSlot();
     const resp = await fetch(url, {
       headers: {
         Authorization: `Bearer ${oneInchKey}`,
@@ -786,7 +816,7 @@ const coinGeckoApis: CoinGeckoApi[] = [
     : []),
   { base: 'https://api.coingecko.com/api/v3', headers: {} },
 ];
-let lastCoinGeckoAt = 0;
+const coinGeckoSlot = makeSpacer(COINGECKO_SPACING_MS);
 const coinGeckoPrices = new Map<string, Promise<number>>();
 
 /**
@@ -845,9 +875,7 @@ const getReferencePrice = (chain: string, token: string): Promise<number> => {
       if (!platform) throw Error(`no CoinGecko platform for ${chain}`);
       const path = `/simple/token_price/${platform}?contract_addresses=${token}&vs_currencies=usd&include_last_updated_at=true`;
       for (let attempt = 1; ; attempt += 1) {
-        const wait = lastCoinGeckoAt + COINGECKO_SPACING_MS - Date.now();
-        if (wait > 0) await delay(wait);
-        lastCoinGeckoAt = Date.now();
+        await coinGeckoSlot();
         const api = coinGeckoApis[0];
         const resp = await fetch(`${api.base}${path}`, {
           headers: { Accept: 'application/json', ...api.headers },
@@ -1001,9 +1029,7 @@ const fetchOneInchSwap = async (
   });
   const url = `${ONE_INCH_API}/${chainId}/swap?${query}`;
   for (let attempt = 1; ; attempt += 1) {
-    const wait = lastOneInchAt + ONE_INCH_SPACING_MS - Date.now();
-    if (wait > 0) await delay(wait);
-    lastOneInchAt = Date.now();
+    await oneInchSlot();
     const resp = await fetch(url, {
       headers: {
         Authorization: `Bearer ${oneInchKey}`,
@@ -1299,22 +1325,28 @@ const planAll = async (phase: WindDownPhase) => {
     getChainConditions(),
   ]);
   const keys = await listPortfolioKeys();
-  const plans: PortfolioPhasePlan[] = [];
-  const excluded: string[] = [];
-  const failed: { portfolioKey: string; error: string }[] = [];
-  for (const key of keys) {
-    if (isExcluded(phase, key)) {
-      excluded.push(key);
-      continue;
-    }
-    try {
-      plans.push((await planPortfolio(phase, key, markets, chains)).plan);
-    } catch (err) {
-      const error = redact(err.message);
-      console.warn(`⚠️ ${key}: ${error}`);
-      failed.push({ portfolioKey: key, error });
-    }
-  }
+  const excluded = keys.filter(key => isExcluded(phase, key));
+  const runLimited = makeConcurrencyLimiter(PLAN_CONCURRENCY);
+  const outcomes = await Promise.all(
+    keys
+      .filter(key => !isExcluded(phase, key))
+      .map(key =>
+        runLimited(async () => {
+          try {
+            return {
+              plan: (await planPortfolio(phase, key, markets, chains)).plan,
+            };
+          } catch (err) {
+            const error = redact(err.message);
+            console.warn(`⚠️ ${key}: ${error}`);
+            return { failed: { portfolioKey: key, error } };
+          }
+        }),
+      ),
+  );
+  // In portfolio order, whatever order they were planned in.
+  const plans = outcomes.flatMap(o => ('plan' in o ? [o.plan!] : []));
+  const failed = outcomes.flatMap(o => ('failed' in o ? [o.failed!] : []));
   if (excluded.length) {
     console.log(`Excluded by ${excludeVar}: ${excluded.join(', ')}`);
   }
