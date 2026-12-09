@@ -83,12 +83,17 @@ test('dust: below 10x the gas of a step, or the dust epsilon', t => {
   t.like(decide(0), { action: 'empty' });
 });
 
-test('dust is reported as dust even when gas is high', t => {
+test('a gas spike defers what is worth taking at normal gas; dust stays dust', t => {
+  // 40M wei against a 30.03M limit: $0.05 a step now, $0.0375 at the limit.
   const highGas = {
     gas: checkGas('Arbitrum', 40_000_000n),
     stepGasUusd: usd(0.05),
   };
-  t.like(decide(0.4, undefined, highGas), { action: 'dust' });
+  t.like(decide(0.37, undefined, highGas), { action: 'dust' });
+  t.like(decide(0.4, undefined, highGas), {
+    action: 'deferred',
+    reason: 'gas above 150% of 30-day median',
+  });
   t.like(decide(500, undefined, highGas), {
     action: 'deferred',
     reason: 'gas above 150% of 30-day median',

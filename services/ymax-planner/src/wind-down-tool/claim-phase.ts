@@ -27,6 +27,7 @@ import {
   BLD_PER_STEP_UBLD,
   classifyPosition,
   DEFAULT_THRESHOLDS,
+  dustStepGasUusd,
   formatUsd,
   type ChainConditions,
   type PlainMerklClaim,
@@ -186,12 +187,33 @@ export const planClaimPhase = ({
       ? bigintMax(
           thresholds.minUusd,
           ACCOUNT_DUST_EPSILON,
-          thresholds.gasMultiple * conditions.stepGasUusd * stepCount,
+          thresholds.gasMultiple * dustStepGasUusd(conditions) * stepCount,
         )
       : undefined;
     const why = `${thresholds.gasMultiple}x the gas of ${e.paysUsdc ? 'the claim' : 'the claim and swap'}`;
+    /** Why the active root may not include rewards up to the last exit. */
+    const staleRoot = () => {
+      const merkl = merklChains[chain];
+      if (lastExitAt === undefined || !merkl?.distributor) return undefined;
+      const needed = lastExitAt + ROOT_AFTER_EXIT_MS;
+      if (
+        merkl.activeRootPostedAt !== undefined &&
+        merkl.activeRootPostedAt >= needed
+      ) {
+        return undefined;
+      }
+      const next = merkl.nextRootActiveAt
+        ? `; next root active ${new Date(merkl.nextRootActiveAt).toISOString()}`
+        : '';
+      return `waiting for a root posted after ${new Date(needed).toISOString()}, an hour after the last exit${next}`;
+    };
     if (claimable === 0n) {
-      if (e.pendingAmount === 0n) {
+      // Claimed up to the active root, which may predate rewards earned
+      // until the exit.
+      const stale = staleRoot();
+      if (stale) {
+        decide('deferred', stale);
+      } else if (e.pendingAmount === 0n) {
         decide('empty');
       } else if (
         minUusd !== undefined &&
@@ -243,21 +265,10 @@ export const planClaimPhase = ({
       );
       continue;
     }
-    if (lastExitAt !== undefined) {
-      const needed = lastExitAt + ROOT_AFTER_EXIT_MS;
-      if (
-        merkl.activeRootPostedAt === undefined ||
-        merkl.activeRootPostedAt < needed
-      ) {
-        const next = merkl.nextRootActiveAt
-          ? `; next root active ${new Date(merkl.nextRootActiveAt).toISOString()}`
-          : '';
-        decide(
-          'deferred',
-          `waiting for a root posted after ${new Date(needed).toISOString()}, an hour after the last exit${next}`,
-        );
-        continue;
-      }
+    const stale = staleRoot();
+    if (stale) {
+      decide('deferred', stale);
+      continue;
     }
     if (e.pendingUusd !== undefined && e.pendingUusd >= minUusd) {
       decide(

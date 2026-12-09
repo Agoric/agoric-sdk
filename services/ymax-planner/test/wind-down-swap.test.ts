@@ -264,7 +264,7 @@ test('swap plan selects instructions by index, amount is the minimum', t => {
   t.deepEqual(p.oneInchSwaps, [ins]);
   t.is(p.moveUusd, usd(11));
   t.true(
-    p.flags.some(f => /XYZ not swapped: .*insufficient liquidity/.test(f)),
+    p.flags.some(f => /XYZ deferred: 1inch: .*insufficient liquidity/.test(f)),
   );
   t.is(p.order, undefined);
 });

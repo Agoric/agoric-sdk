@@ -30,6 +30,7 @@ import {
   BLD_PER_STEP_UBLD,
   classifyPosition,
   DEFAULT_THRESHOLDS,
+  dustStepGasUusd,
   formatUsd,
   type ChainConditions,
   type PlainOneInchSwap,
@@ -253,7 +254,7 @@ const precheck = ({
       const minUusd = bigintMax(
         thresholds.minUusd,
         ACCOUNT_DUST_EPSILON,
-        thresholds.gasMultiple * conditions.stepGasUusd,
+        thresholds.gasMultiple * dustStepGasUusd(conditions),
       );
       if (t.referenceUusd < minUusd) {
         return {
@@ -341,7 +342,9 @@ export const planSwapPhase = (
       continue;
     }
     if ('error' in quote) {
-      decide('report-only', quote.error);
+      // Failed or refused quotes (an outage, or a poor route that may come
+      // back) leave work to do: retry later, or override for a test.
+      decide('deferred', `1inch: ${quote.error}`);
       continue;
     }
     const { instructions } = quote;

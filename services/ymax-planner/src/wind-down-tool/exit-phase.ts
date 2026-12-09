@@ -116,6 +116,17 @@ export type ChainConditions = {
   stepGasUusd: Uusd;
 };
 
+/**
+ * A step's gas cost, for dust thresholds: while gas is above the spike gate,
+ * what the step would cost at the gate's limit (scaling the whole estimate
+ * by the base fee, roughly). A spike then defers a step that is worth taking
+ * at normal prices, rather than making it dust.
+ */
+export const dustStepGasUusd = ({ gas, stepGasUusd }: ChainConditions) =>
+  gas.ok || gas.currentWei <= 0n
+    ? stepGasUusd
+    : (stepGasUusd * gas.limitWei) / gas.currentWei;
+
 /** What the contract publishes about a portfolio, as far as planning needs. */
 export type PortfolioStatusView = {
   positionKeys: string[];
@@ -313,7 +324,7 @@ export const decidePrincipalPosition = ({
   }
   const minUusd = bigintMax(
     thresholds.minUusd,
-    thresholds.gasMultiple * conditions.stepGasUusd,
+    thresholds.gasMultiple * dustStepGasUusd(conditions),
   );
   if (balanceUusd < minUusd) {
     return {

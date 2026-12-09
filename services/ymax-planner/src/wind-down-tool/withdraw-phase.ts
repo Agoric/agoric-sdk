@@ -31,6 +31,7 @@ import {
   BLD_PER_STEP_UBLD,
   classifyPosition,
   DEFAULT_THRESHOLDS,
+  dustStepGasUusd,
   formatUsd,
   type ChainConditions,
   type PlainStep,
@@ -300,7 +301,7 @@ export const planWithdrawPhase = (
       thresholds.minUusd,
       ACCOUNT_DUST_EPSILON,
       routeMin,
-      thresholds.gasMultiple * conditions.stepGasUusd,
+      thresholds.gasMultiple * dustStepGasUusd(conditions),
     );
     if (uusd < minUusd) {
       cashDecision(
@@ -362,7 +363,7 @@ export const planWithdrawPhase = (
   const minPayout = bigintMax(
     thresholds.minUusd,
     ACCOUNT_DUST_EPSILON,
-    thresholds.gasMultiple * conditions.stepGasUusd,
+    thresholds.gasMultiple * dustStepGasUusd(conditions),
   );
   if (total < minPayout) {
     holdBack(

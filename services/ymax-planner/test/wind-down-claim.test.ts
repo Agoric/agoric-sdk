@@ -231,6 +231,17 @@ test('claims wait for a root that includes rewards until the last exit', t => {
     }).decisions,
     [{ action: 'deferred', reason: /next root active 2026-12-08T19:00:00/ }],
   );
+  // Claimed up to a root from before the exit: more may come.
+  const claimed = usdcReward(0, {
+    claimedAmount: 1_000n,
+    cumulativeAmount: 1_000n,
+  });
+  decided(t, plan([claimed], { lastExitAt }).decisions, [
+    { action: 'deferred', reason: /waiting for a root posted after/ },
+  ]);
+  decided(t, plan([claimed], { lastExitAt: lastExitAt - 1 }).decisions, [
+    { action: 'empty' },
+  ]);
   // Without an exit by the tool, any root the proofs match will do.
   decided(
     t,
