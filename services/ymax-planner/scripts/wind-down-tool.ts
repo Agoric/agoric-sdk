@@ -104,6 +104,7 @@ import {
   MAX_PRICE_GAP_OVERRIDE_BPS,
   planSwapPhase,
   swapCandidates,
+  swapDust,
   swapKey,
   type OneInchSwapResponse,
   type RewardTokenBalance,
@@ -1094,20 +1095,36 @@ const planPortfolio = async (
       }
     }
     // Positions the exit phase leaves as dust, at the usual thresholds, would
-    // never be exited: they don't hold the payout back.
+    // never be exited: they don't hold the payout back. Dust depends on gas,
+    // so only on chains where gas is not spiking: otherwise a spike would
+    // make real holdings look like dust, and leave them behind.
+    const calmChains = Object.fromEntries(
+      Object.entries(chains).filter(([_c, c]) => c.gas.ok),
+    );
     const exitDust = new Set(
       planExitPhase({
         portfolioKey,
         status,
         balances,
         markets,
-        chains,
+        chains: calmChains,
         usdcTokenIds,
         payoutChain,
         shareHoldings,
       })
         .decisions.filter(d => d.action === 'dust')
         .map(d => d.place),
+    );
+    // Likewise reward tokens the swap phase leaves as dust.
+    const swapDustKeys = new Set(
+      swapDust({
+        portfolioKey,
+        status,
+        tokens: rewardTokens,
+        chains: calmChains,
+        balances,
+        payoutChain,
+      }).map(t => swapKey(t.chain, t.tokenId)),
     );
     const cosmosCash = Object.fromEntries(
       (['agoric', 'noble'] as const).flatMap(chain => {
@@ -1129,6 +1146,7 @@ const planPortfolio = async (
         thresholds,
         allowNonCash,
         exitDust,
+        swapDust: swapDustKeys,
       }),
     };
   }

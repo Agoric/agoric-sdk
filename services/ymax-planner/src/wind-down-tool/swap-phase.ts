@@ -197,7 +197,7 @@ export const makeSwapInstructions = ({
   });
 };
 
-type SwapPlanArgs = {
+export type SwapPlanArgs = {
   portfolioKey: `portfolio${number}`;
   status: PortfolioStatusView;
   tokens: RewardTokenBalance[];
@@ -285,6 +285,12 @@ const precheck = ({
 export const swapCandidates = (args: SwapPlanArgs): RewardTokenBalance[] => {
   const outcomes = precheck(args);
   return args.tokens.filter(t => outcomes.get(t) === undefined);
+};
+
+/** The tokens this phase leaves as dust: never worth swapping. */
+export const swapDust = (args: SwapPlanArgs): RewardTokenBalance[] => {
+  const outcomes = precheck(args);
+  return args.tokens.filter(t => outcomes.get(t)?.action === 'dust');
 };
 
 /**

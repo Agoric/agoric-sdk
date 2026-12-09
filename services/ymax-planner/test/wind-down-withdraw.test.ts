@@ -11,6 +11,7 @@ import {
   compareWithConfirmed,
   stepChains,
 } from '../src/wind-down-tool/submission.ts';
+import { swapKey } from '../src/wind-down-tool/swap-phase.ts';
 import {
   planWithdrawPhase,
   type WithdrawPlanArgs,
@@ -212,6 +213,15 @@ test('reward tokens left unswapped hold back a payout', t => {
   t.is(
     plan({ balances, rewardTokens: [{ ...token, referenceUusd: 10n }] }).steps
       .length,
+    1,
+  );
+  // left as dust by the swap phase: ignored
+  t.is(
+    plan({
+      balances,
+      rewardTokens: [{ ...token, referenceUusd: usd(0.5) }],
+      swapDust: new Set([swapKey(token.chain, token.tokenId)]),
+    }).steps.length,
     1,
   );
   // nothing held

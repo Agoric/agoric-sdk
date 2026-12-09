@@ -14,8 +14,9 @@
  * Only cash is paid out: the earlier phases turn positions and rewards into
  * cash. A portfolio that still holds anything else (a position or a reward
  * token, stuck or not) is held back unless `allowNonCash` is set, so that
- * each owner gets one payout. Positions the exit phase leaves as dust don't
- * count: they would never be exited. USDC in the Agoric and Noble accounts is only
+ * each owner gets one payout. Positions the exit phase leaves as dust, and
+ * reward tokens the swap phase leaves as dust, don't count: they would never
+ * be turned into cash. USDC in the Agoric and Noble accounts is only
  * reported. Cosmos-owned portfolios have no EVM owner to pay.
  *
  * A chain's USDC is moved only when it is not dust: at least `gasMultiple`
@@ -38,7 +39,7 @@ import {
   type PositionDecision,
   type WindDownThresholds,
 } from './exit-phase.ts';
-import type { RewardTokenBalance } from './swap-phase.ts';
+import { swapKey, type RewardTokenBalance } from './swap-phase.ts';
 
 /** micro-USD (or micro-USDC, treated at parity) */
 type Uusd = bigint;
@@ -69,6 +70,11 @@ export type WithdrawPlanArgs = {
   allowNonCash?: boolean;
   /** Positions the exit phase leaves as dust: they don't hold a payout back. */
   exitDust?: ReadonlySet<string>;
+  /**
+   * Reward tokens the swap phase leaves as dust, by `swapKey`: they don't
+   * hold a payout back.
+   */
+  swapDust?: ReadonlySet<string>;
 };
 
 /** What is left in the portfolio other than cash, as decisions to report. */
@@ -77,6 +83,7 @@ const nonCashHoldings = ({
   balances,
   rewardTokens,
   exitDust,
+  swapDust,
 }: WithdrawPlanArgs): PositionDecision[] => {
   const held: PositionDecision[] = [];
   for (const place of status.positionKeys) {
@@ -105,6 +112,7 @@ const nonCashHoldings = ({
     ) {
       continue;
     }
+    if (swapDust?.has(swapKey(t.chain, t.tokenId))) continue;
     held.push({
       place: `@${t.chain}`,
       chain: t.chain,
