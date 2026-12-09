@@ -14,7 +14,8 @@
  * Only cash is paid out: the earlier phases turn positions and rewards into
  * cash. A portfolio that still holds anything else (a position or a reward
  * token, stuck or not) is held back unless `allowNonCash` is set, so that
- * each owner gets one payout. USDC in the Agoric and Noble accounts is only
+ * each owner gets one payout. Positions the exit phase leaves as dust don't
+ * count: they would never be exited. USDC in the Agoric and Noble accounts is only
  * reported. Cosmos-owned portfolios have no EVM owner to pay.
  *
  * A chain's USDC is moved only when it is not dust: at least `gasMultiple`
@@ -66,6 +67,8 @@ export type WithdrawPlanArgs = {
   thresholds?: WindDownThresholds;
   /** Pay out even though non-cash holdings remain. */
   allowNonCash?: boolean;
+  /** Positions the exit phase leaves as dust: they don't hold a payout back. */
+  exitDust?: ReadonlySet<string>;
 };
 
 /** What is left in the portfolio other than cash, as decisions to report. */
@@ -73,6 +76,7 @@ const nonCashHoldings = ({
   status,
   balances,
   rewardTokens,
+  exitDust,
 }: WithdrawPlanArgs): PositionDecision[] => {
   const held: PositionDecision[] = [];
   for (const place of status.positionKeys) {
@@ -81,6 +85,7 @@ const nonCashHoldings = ({
     if (balanceUusd !== undefined && balanceUusd < ACCOUNT_DUST_EPSILON) {
       continue;
     }
+    if (exitDust?.has(place)) continue;
     held.push({
       place,
       chain: classifyPosition(place)?.chain,

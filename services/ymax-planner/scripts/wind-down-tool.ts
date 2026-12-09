@@ -1093,6 +1093,22 @@ const planPortfolio = async (
         balances[place] = snapshot.positions[place];
       }
     }
+    // Positions the exit phase leaves as dust, at the usual thresholds, would
+    // never be exited: they don't hold the payout back.
+    const exitDust = new Set(
+      planExitPhase({
+        portfolioKey,
+        status,
+        balances,
+        markets,
+        chains,
+        usdcTokenIds,
+        payoutChain,
+        shareHoldings,
+      })
+        .decisions.filter(d => d.action === 'dust')
+        .map(d => d.place),
+    );
     const cosmosCash = Object.fromEntries(
       (['agoric', 'noble'] as const).flatMap(chain => {
         const uusd = snapshot.accounts[chain];
@@ -1112,6 +1128,7 @@ const planPortfolio = async (
         cctpV2Min,
         thresholds,
         allowNonCash,
+        exitDust,
       }),
     };
   }

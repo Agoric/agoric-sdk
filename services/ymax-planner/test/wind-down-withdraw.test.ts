@@ -170,6 +170,28 @@ test('holds back a payout while non-cash holdings remain', t => {
   );
 });
 
+test('positions the exit phase leaves as dust do not hold back a payout', t => {
+  const args: Partial<WithdrawPlanArgs> = {
+    status: status({ positionKeys: ['Aave_Optimism', 'Compound_Base'] }),
+    balances: {
+      '@Arbitrum': usd(50),
+      Aave_Optimism: usd(0.03),
+      Compound_Base: usd(0.03),
+    },
+  };
+  t.deepEqual(plan(args).steps, []);
+  t.deepEqual(
+    plan({ ...args, exitDust: new Set(['Aave_Optimism']) }).steps,
+    [],
+  );
+  const p = plan({
+    ...args,
+    exitDust: new Set(['Aave_Optimism', 'Compound_Base']),
+  });
+  t.is(p.steps.length, 1);
+  t.deepEqual(p.flags, []);
+});
+
 test('reward tokens left unswapped hold back a payout', t => {
   const token = {
     chain: 'Ethereum',
