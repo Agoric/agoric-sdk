@@ -1105,8 +1105,11 @@ const cctpV2Min = (src: string, dest: string) => {
   return link ? (link.min ?? 0n) : undefined;
 };
 
-const toUusd = (usdc: number | undefined) =>
-  Number.isFinite(usdc) && usdc! > 0 ? BigInt(Math.round(usdc! * 1e6)) : 0n;
+/** USDC as uusd; undefined when YDS couldn't value it (null). */
+const toUusd = (usdc: number | null | undefined) =>
+  typeof usdc === 'number' && Number.isFinite(usdc)
+    ? BigInt(Math.round(Math.max(usdc, 0) * 1e6))
+    : undefined;
 
 /**
  * The portfolio's balances as YDS last saw them, in uusd: only for what the
@@ -1117,14 +1120,14 @@ const getYdsSnapshot = async (portfolioKey: string) => {
     data: {
       latestSnapshot?: {
         balances?: {
-          positions?: Record<string, number>;
-          accounts?: Record<string, number>;
+          positions?: Record<string, number | null>;
+          accounts?: Record<string, number | null>;
         };
       };
     };
   }>(`portfolios/${portfolioKey}`);
   const { positions = {}, accounts = {} } = data.latestSnapshot?.balances ?? {};
-  const mapValues = (r: Record<string, number>) =>
+  const mapValues = (r: Record<string, number | null>) =>
     Object.fromEntries(Object.entries(r).map(([k, v]) => [k, toUusd(v)]));
   return {
     positions: mapValues(positions) as Record<string, bigint | undefined>,
@@ -1167,9 +1170,11 @@ const planPortfolio = async (
     for (const [place, { valueUusd }] of Object.entries(shareHoldings)) {
       balances[place] = valueUusd;
     }
-    // Positions not read on chain (e.g. on Noble): as YDS last saw them.
+    // Positions not read on chain (e.g. on Noble): as YDS last saw them. A
+    // failed read on chain stays unknown, rather than taking a snapshot that
+    // may be stale, so that it holds the payout back.
     for (const place of status.positionKeys) {
-      if (balances[place] === undefined) {
+      if (!Object.hasOwn(balances, place)) {
         balances[place] = snapshot.positions[place];
       }
     }
