@@ -307,6 +307,29 @@ test('a running flow makes the portfolio busy', t => {
   t.true(p.flags.some(f => f.startsWith('flows running')));
 });
 
+test('only the latest flow running makes the portfolio busy', t => {
+  const balances = { '@Arbitrum': usd(50) };
+  const latestRunning = plan({
+    status: status({ flowsRunning: { flow5: {}, flow6: {} }, flowCount: 6 }),
+    balances,
+  });
+  t.false(latestRunning.ready);
+  t.true(latestRunning.flags.some(f => f.startsWith('flows running')));
+
+  // As startWindDown checks: an older stuck flow does not block, but shows.
+  const olderStuck = plan({
+    status: status({ flowsRunning: { flow5: {} }, flowCount: 6 }),
+    balances,
+  });
+  t.true(olderStuck.ready);
+  t.is(olderStuck.steps.length, 1);
+  t.true(
+    olderStuck.flags.some(f =>
+      f.startsWith('older flows still running: flow5'),
+    ),
+  );
+});
+
 test('compareWithConfirmed tells a CCTPv2 transfer from a plain move', t => {
   const balances = { '@Arbitrum': usd(50), '@Base': usd(20) };
   const confirmed = plan({ balances });

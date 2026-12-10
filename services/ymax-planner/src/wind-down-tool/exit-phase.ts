@@ -134,6 +134,29 @@ export type PortfolioStatusView = {
   rebalanceCount: number;
   sourceAccountId?: string;
   flowsRunning?: Record<string, unknown>;
+  /** The id of the latest flow, as `flow${flowCount}`. */
+  flowCount?: number;
+};
+
+/**
+ * `startWindDown` refuses only while the portfolio's latest flow is running.
+ * An older flow left running (stuck) does not block it, so it is flagged
+ * instead. Without `flowCount`, any running flow blocks.
+ */
+export const runningFlows = (
+  status: Pick<PortfolioStatusView, 'flowsRunning' | 'flowCount'>,
+): { ready: boolean; flag?: string } => {
+  const running = Object.keys(status.flowsRunning ?? {});
+  if (!running.length) return { ready: true };
+  const latest =
+    status.flowCount === undefined ? undefined : `flow${status.flowCount}`;
+  const ready = latest !== undefined && !running.includes(latest);
+  return {
+    ready,
+    flag: ready
+      ? `older flows still running: ${running.join(', ')}; the contract waits only for the latest flow`
+      : `flows running: ${running.join(', ')}`,
+  };
 };
 
 export type PositionAction =
@@ -560,12 +583,9 @@ export const planExitPhase = ({
     }
   }
 
-  const ready = Object.keys(status.flowsRunning ?? {}).length === 0;
+  const { ready, flag: flowFlag } = runningFlows(status);
   if (steps.length) {
-    if (!ready)
-      flags.push(
-        `flows running: ${Object.keys(status.flowsRunning!).join(', ')}`,
-      );
+    if (flowFlag) flags.push(flowFlag);
     if (!status.sourceAccountId) {
       flags.push('cosmos-owned portfolio (no EVM owner)');
     } else if (!payoutChain) {

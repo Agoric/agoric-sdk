@@ -35,6 +35,7 @@ import {
   type PortfolioPhasePlan,
   type PortfolioStatusView,
   type PositionDecision,
+  runningFlows,
   type WindDownThresholds,
 } from './exit-phase.ts';
 
@@ -302,13 +303,9 @@ export const planClaimPhase = ({
     }
   }
 
-  const ready = Object.keys(status.flowsRunning ?? {}).length === 0;
+  const { ready, flag: flowFlag } = runningFlows(status);
   if (steps.length) {
-    if (!ready) {
-      flags.push(
-        `flows running: ${Object.keys(status.flowsRunning!).join(', ')}`,
-      );
-    }
+    if (flowFlag) flags.push(flowFlag);
     if (!status.sourceAccountId) {
       flags.push('cosmos-owned portfolio (no EVM owner)');
     } else if (!payoutChain) {

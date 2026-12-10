@@ -38,6 +38,7 @@ import {
   type PortfolioPhasePlan,
   type PortfolioStatusView,
   type PositionDecision,
+  runningFlows,
   type WindDownThresholds,
 } from './exit-phase.ts';
 import { swapKey, type RewardTokenBalance } from './swap-phase.ts';
@@ -147,14 +148,10 @@ export const planWithdrawPhase = (
   const steps: PlainStep[] = [];
 
   const finish = (): PortfolioPhasePlan => {
-    const ready = Object.keys(status.flowsRunning ?? {}).length === 0;
+    const { ready, flag: flowFlag } = runningFlows(status);
     const moveUusd = steps.length ? steps[steps.length - 1].amount : 0n;
     if (steps.length) {
-      if (!ready) {
-        flags.unshift(
-          `flows running: ${Object.keys(status.flowsRunning!).join(', ')}`,
-        );
-      }
+      if (flowFlag) flags.unshift(flowFlag);
       if (moveUusd >= thresholds.largeFlowUusd) {
         flags.push(`large payout: ${formatUsd(moveUusd)}`);
       }
