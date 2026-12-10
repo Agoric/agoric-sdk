@@ -24,7 +24,9 @@
  * to do, 4 refused or needs attention, 1 error.
  *
  * Environment (also read from `$DOTENV`, default `.env.wind-down`):
- * CONTRACT_INSTANCE (ymax0 | ymax1), ALCHEMY_API_KEY, MNEMONIC (submit only),
+ * CONTRACT_INSTANCE (ymax0 | ymax1), ALCHEMY_API_KEY,
+ * MNEMONIC_YMAX0 / MNEMONIC_YMAX1 (submit only: the instance's planner wallet;
+ * MNEMONIC is used when the instance's own is unset),
  * ONE_INCH_KEY (claim phase: prices reward tokens; swap phase: quotes swaps),
  * COINGECKO_API_KEY (swap phase, optional: reference prices; without a
  * working key, CoinGecko's keyless API is used),
@@ -1869,9 +1871,12 @@ const cmdSubmit = async (
     return EXIT.ok;
   }
 
+  const mnemonicVar = `MNEMONIC_${contract.toUpperCase()}`;
   const mnemonic =
+    env[mnemonicVar] ||
     env.MNEMONIC ||
-    (console.error('MNEMONIC is required to submit'), process.exit(EXIT.error));
+    (console.error(`${mnemonicVar} (or MNEMONIC) is required to submit`),
+    process.exit(EXIT.error));
   const { address, client } = await makeStargateClientKit(mnemonic, {
     connectWithSigner: SigningStargateClient.connectWithSigner,
     rpcAddr: networkConfig.rpcAddrs[0],
