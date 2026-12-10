@@ -25,8 +25,8 @@
  *
  * Environment (also read from `$DOTENV`, default `.env.wind-down`):
  * CONTRACT_INSTANCE (ymax0 | ymax1), ALCHEMY_API_KEY,
- * MNEMONIC_YMAX0 / MNEMONIC_YMAX1 (submit only: the instance's planner wallet;
- * MNEMONIC is used when the instance's own is unset),
+ * MNEMONIC_YMAX0 / MNEMONIC_YMAX1 (submit only: the instance's planner wallet,
+ * checked against its known address on mainnet),
  * ONE_INCH_KEY (claim phase: prices reward tokens; swap phase: quotes swaps),
  * COINGECKO_API_KEY (swap phase, optional: reference prices; without a
  * working key, CoinGecko's keyless API is used),
@@ -157,6 +157,16 @@ const GET_L1_FEE_UPPER_BOUND = '0xf1c7a58b';
 /** Agoric tx gas: at least what the planner uses, at its price. */
 const MIN_AGORIC_GAS = 400_000;
 const UBLD_PER_GAS = 0.025;
+
+/**
+ * Each instance's planner wallet on mainnet. The wallet's `planner` entry is
+ * the only link to the contract, so a signer for the wrong instance would act
+ * on the other instance's portfolio of the same id.
+ */
+const MAINNET_PLANNER_ADDRESS = harden({
+  ymax0: 'agoric1y3e3mlnrkuh6j2qcnlrtap42j8mzw240vwr74j',
+  ymax1: 'agoric1xdfll34ky0exc78zzaf6vf44a2udngk9aetxau',
+});
 
 const EXIT = { ok: 0, error: 1, waiting: 2, done: 3, refused: 4 } as const;
 
@@ -1874,13 +1884,23 @@ const cmdSubmit = async (
   const mnemonicVar = `MNEMONIC_${contract.toUpperCase()}`;
   const mnemonic =
     env[mnemonicVar] ||
-    env.MNEMONIC ||
-    (console.error(`${mnemonicVar} (or MNEMONIC) is required to submit`),
+    (console.error(`${mnemonicVar} is required to submit`),
     process.exit(EXIT.error));
   const { address, client } = await makeStargateClientKit(mnemonic, {
     connectWithSigner: SigningStargateClient.connectWithSigner,
     rpcAddr: networkConfig.rpcAddrs[0],
   });
+  if (agoricNet === 'main') {
+    const expected = MAINNET_PLANNER_ADDRESS[contract];
+    if (address !== expected) {
+      console.error(
+        `Refused: ${mnemonicVar} signs as ${address}, not the ${contract} planner ${expected}. Nothing was sent.`,
+      );
+      return EXIT.error;
+    }
+  } else {
+    console.warn(`⚠️ ${agoricNet}: the planner address is not checked.`);
+  }
   console.log(`Signing as ${address}`);
   // Take the lock before signing: once broadcast, the next submission must
   // wait until YDS says how this one ended.
