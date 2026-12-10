@@ -184,3 +184,52 @@ test('instrument steps stay on the instrument chain', t => {
     }
   }
 });
+
+const recovery = (
+  flowType: FlowPlanContext['flowType'],
+  toChain = 'Arbitrum',
+): FlowPlanContext => ({
+  flowType,
+  isEvmPortfolio: false,
+  paysRecoveryAccount: true,
+  toChain,
+});
+
+test('recovery payouts go to the flow chain in withdraw flows', t => {
+  t.notThrows(() =>
+    vetFlowPlanPlaces(recovery('withdraw'), {
+      flow: [
+        step('@Base', '@Arbitrum'),
+        step('@noble', '@Arbitrum'),
+        step('@Arbitrum', '-Arbitrum'),
+      ],
+      order: [[2, [0, 1]]],
+    }),
+  );
+  t.throws(
+    () => vetFlowPlanPlaces(recovery('withdraw'), [step('@Base', '-Base')]),
+    { message: '"-Base" does not match flow chain "Arbitrum"' },
+  );
+  t.throws(
+    () =>
+      vetFlowPlanPlaces(recovery('rebalance'), [
+        step('@Arbitrum', '-Arbitrum'),
+      ]),
+    { message: '"-Arbitrum" not allowed in "rebalance" flow' },
+  );
+  t.throws(
+    () =>
+      vetFlowPlanPlaces(recovery('withdraw'), [step('+Arbitrum', '@Arbitrum')]),
+    { message: 'portfolio has no EVM owner for "+Arbitrum"' },
+  );
+});
+
+test('without a recovery account, a cosmos portfolio has no -Chain', t => {
+  t.throws(
+    () =>
+      vetFlowPlanPlaces({ ...cosmos('withdraw'), toChain: 'Arbitrum' }, [
+        step('@Arbitrum', '-Arbitrum'),
+      ]),
+    { message: 'portfolio has no EVM owner for "-Arbitrum"' },
+  );
+});

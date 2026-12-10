@@ -1034,6 +1034,16 @@ const assertExecutionBindings = (
         Fail`reward claims and swaps cannot withdraw at movement ${q(i)}`;
       assertRewardBinding(move, boundStep, getEvmContracts);
     }
+    if (boundStep?.kind === 'recoveryPayout') {
+      const chain = getWithdrawChainOfPlaceRef(move.dest);
+      (chain &&
+        move.src === `@${chain}` &&
+        move.amount.value > 0n &&
+        !move.withdraw &&
+        !move.claimRewards &&
+        !move.swap) ||
+        Fail`recovery payout must be a positive same-chain transfer at movement ${q(i)}`;
+    }
     if (boundStep?.kind === 'redeemShares') {
       isERC4626MorphoInstrumentId(move.src) ||
         Fail`share redemption requires a Morpho vault at movement ${q(i)}`;
@@ -1626,7 +1636,19 @@ const stepFlow = async (
         // Same-chain EVM transfer: from portfolio's smart wallet to user's address
         const destChain = way.dest;
         const sourceAccountId = kit.reader.getSourceAccountId();
-        if (!sourceAccountId) {
+        // A wind-down withdrawal of a portfolio without an EVM owner pays the
+        // recovery account instead. Best effort: this runs as the flow's
+        // movements are queued, so an owner transfer completed after that,
+        // while earlier steps run, doesn't stop the payout. See
+        // docs-design/auto-withdraw.md.
+        const recoveryAccountId =
+          boundStep?.kind === 'recoveryPayout'
+            ? boundStep.accountId
+            : undefined;
+        !(recoveryAccountId && sourceAccountId) ||
+          Fail`portfolio now has an EVM owner; not paying the recovery account`;
+        const payeeAccountId = recoveryAccountId ?? sourceAccountId;
+        if (!payeeAccountId) {
           throw Fail`withdrawToEVM requires sourceAccountId to be set`;
         }
 
@@ -1649,7 +1671,7 @@ const stepFlow = async (
               erc20ABI,
             );
             const { accountAddress: userAddress } =
-              parseAccountId(sourceAccountId);
+              parseAccountId(payeeAccountId);
             usdc.transfer(userAddress as `0x${string}`, amount.value);
             const calls = session.finish();
 

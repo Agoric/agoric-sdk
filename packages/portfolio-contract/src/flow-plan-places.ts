@@ -18,6 +18,11 @@ export type FlowPlanContext = {
   flowType: FlowDetail['type'];
   /** Whether the portfolio was opened from EVM (has a `sourceAccountId`) */
   isEvmPortfolio: boolean;
+  /**
+   * Whether `-Chain` pays the wind-down recovery account, for a wind-down
+   * withdrawal of a portfolio without an EVM owner.
+   */
+  paysRecoveryAccount?: boolean;
   /** EVM chain of the owner's deposit, for EVM deposit flows */
   fromChain?: string;
   /** EVM chain of the owner's withdrawal, for EVM withdraw flows */
@@ -35,13 +40,14 @@ const checkSeatPlace = (
 };
 
 const checkEvmOwnerPlace = (
-  { flowType, isEvmPortfolio }: FlowPlanContext,
+  { flowType }: FlowPlanContext,
+  hasEvmPayee: boolean,
   expected: 'withdraw' | 'deposit',
   chain: AxelarChain,
   flowChain: string | undefined,
   ref: string,
 ) => {
-  isEvmPortfolio || Fail`portfolio has no EVM owner for ${q(ref)}`;
+  hasEvmPayee || Fail`portfolio has no EVM owner for ${q(ref)}`;
   flowType === expected || Fail`${q(ref)} not allowed in ${q(flowType)} flow`;
   chain === flowChain ||
     Fail`${q(ref)} does not match flow chain ${q(flowChain)}`;
@@ -90,7 +96,8 @@ harden(vetInstrumentAccountChain);
  * - `<Deposit>` (src) only in deposit flows, `<Cash>` (dest) only in withdraw
  *   flows, and only for portfolios with a user seat (not EVM-originated).
  * - `+Chain` (src) only in deposit flows from that chain, `-Chain` (dest) only
- *   in withdraw flows to that chain, and only for EVM-originated portfolios.
+ *   in withdraw flows to that chain, and only for EVM-originated portfolios
+ *   or wind-down withdrawals that pay the recovery account.
  * - `+agoric` is the portfolio's own deposit account, not an owner place;
  *   funds only enter it via `<Deposit>` (or external transfers), so it is
  *   unrestricted here. Revisit with #12309.
@@ -121,6 +128,7 @@ export const vetFlowPlanPlaces = (
     if (depositChain) {
       checkEvmOwnerPlace(
         context,
+        context.isEvmPortfolio,
         'deposit',
         depositChain,
         context.fromChain,
@@ -131,6 +139,7 @@ export const vetFlowPlanPlaces = (
     if (withdrawChain) {
       checkEvmOwnerPlace(
         context,
+        context.isEvmPortfolio || !!context.paysRecoveryAccount,
         'withdraw',
         withdrawChain,
         context.toChain,

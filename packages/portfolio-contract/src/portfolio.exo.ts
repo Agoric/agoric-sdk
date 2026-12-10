@@ -91,7 +91,7 @@ import {
   preparePortfolioDelegationKit,
   type PortfolioDelegationClient,
 } from './delegation.exo.ts';
-import { vetFlowPlanPlaces } from './flow-plan-places.ts';
+import { type FlowPlanContext, vetFlowPlanPlaces } from './flow-plan-places.ts';
 import { generateNobleForwardingAddress } from './noble-fwd-calc.js';
 import {
   assertMandateForAllocation,
@@ -216,9 +216,14 @@ type RunningFlowDetail = {
   sync: MaybeResolvedVowKit<FlowPlanResult>;
 } & FlowDetail;
 
-const flowPlanContext = (detail: FlowDetail, isEvmPortfolio: boolean) => ({
+const flowPlanContext = (
+  detail: FlowDetail,
+  isEvmPortfolio: boolean,
+  paysRecoveryAccount = false,
+): FlowPlanContext => ({
   flowType: detail.type,
   isEvmPortfolio,
+  ...(paysRecoveryAccount && { paysRecoveryAccount }),
   ...(detail.type === 'deposit' && { fromChain: detail.fromChain }),
   ...(detail.type === 'withdraw' && { toChain: detail.toChain }),
 });
@@ -402,7 +407,7 @@ const accountStateByChain = (
   return harden(byChain) as StatusFor['portfolio']['accountStateByChain'];
 };
 
-const { fromEntries, keys } = Object;
+const { fromEntries, keys, values } = Object;
 
 const makePortfolioAgentsRecord = (
   delegations?: PortfolioKitState['delegations'],
@@ -502,8 +507,7 @@ export const preparePortfolioKit = (
     deliverDelegation,
     verifyPortfolioObservations,
     timerService,
-    windDown = false,
-    windDownConfig,
+    windDown,
   }: {
     executePlan: (
       seat: ZCFSeat,
@@ -557,8 +561,12 @@ export const preparePortfolioKit = (
     ) => Promise<void>;
     verifyPortfolioObservations: PortfolioObservationsVerifier;
     timerService: ERemote<TimerService>;
-    windDown?: boolean;
-    windDownConfig?: FlowConfig;
+    /** Present when the planner may start wind-down flows */
+    windDown?: {
+      config?: FlowConfig;
+      /** Payee of wind-down withdrawals for portfolios without an EVM owner */
+      recoveryAccountId?: AccountId;
+    };
   },
 ) => {
   const planBindingAddresses = {
@@ -1238,7 +1246,7 @@ export const preparePortfolioKit = (
           plan: FundsFlowPlan | MovementDesc[],
           observations: PlanObservations = { balances: {}, instrumentTvls: {} },
         ): Promise<FlowKey> {
-          windDown || Fail`wind-down is not enabled`;
+          if (!windDown) throw Fail`wind-down is not enabled`;
           await null;
           const { reader, manager, planner } = this.facets;
           reader.checkVersion(
@@ -1258,12 +1266,21 @@ export const preparePortfolioKit = (
             (!step.src.startsWith('+') && !step.dest.startsWith('+')) ||
               Fail`wind-down cannot use a deposit place`;
           }
-          const { sourceAccountId } = this.state;
+          const { sourceAccountId, pendingOwnerTransfer } = this.state;
           let detail: FlowDetail;
+          let recoveryAccountId: AccountId | undefined;
           if (type === 'withdraw') {
+            // An owner accepting the transfer would no longer match the payee.
+            !pendingOwnerTransfer ||
+              Fail`wind-down withdraw is blocked by a pending ownership transfer`;
+            // Without an EVM owner, pay the recovery account, if configured.
+            recoveryAccountId = sourceAccountId
+              ? undefined
+              : windDown.recoveryAccountId;
             const { reference } = parseAccountId(
               sourceAccountId ??
-                Fail`wind-down withdraw requires an EVM portfolio`,
+                recoveryAccountId ??
+                Fail`wind-down withdraw requires an EVM portfolio or a recovery account`,
             );
             const toChain =
               eip155ChainIdToAxelarChain[reference as `${number}`];
@@ -1280,7 +1297,10 @@ export const preparePortfolioKit = (
           } else {
             detail = { type };
           }
-          vetFlowPlanPlaces(flowPlanContext(detail, !!sourceAccountId), plan);
+          vetFlowPlanPlaces(
+            flowPlanContext(detail, !!sourceAccountId, !!recoveryAccountId),
+            plan,
+          );
           if (detail.type === 'withdraw') {
             detail.amount.value > 0n ||
               Fail`wind-down withdraw requires a positive owner payout`;
@@ -1293,14 +1313,30 @@ export const preparePortfolioKit = (
             ? (await E(timerService).getCurrentTimestamp()).absValue
             : 0n;
           // The clock read yields; recheck the owner policy and submission count.
+          // The timer vat answers before any other chain I/O is processed, so
+          // an owner transfer can't complete meanwhile: the payee stands.
           reader.checkVersion(
             syncState.policyVersion,
             syncState.rebalanceCount,
           );
-          const boundSteps = bindWindDownPlan(plan, observations, {
-            ...planBindingAddresses,
-            now,
-          });
+          const boundSteps = {
+            ...bindWindDownPlan(plan, observations, {
+              ...planBindingAddresses,
+              now,
+            }),
+          };
+          // Only this flow's payout steps may pay the recovery account.
+          if (recoveryAccountId && detail.type === 'withdraw') {
+            for (const [i, { src, dest }] of steps.entries()) {
+              if (dest !== `-${detail.toChain}`) continue;
+              src === `@${detail.toChain}` ||
+                Fail`recovery payout to ${q(dest)} must come from ${q(`@${detail.toChain}`)}, not ${q(src)}`;
+              boundSteps[i] = {
+                kind: 'recoveryPayout',
+                accountId: recoveryAccountId,
+              };
+            }
+          }
           insistLatestFlowFinished(this.state);
           const startedFlow = manager.startFlow(detail);
           planner.submitVersion(
@@ -1317,7 +1353,7 @@ export const preparePortfolioKit = (
             this.facets,
             undefined,
             startedFlow,
-            windDownConfig,
+            windDown.config,
           );
           return `flow${startedFlow.flowId}`;
         },
@@ -1614,16 +1650,21 @@ export const preparePortfolioKit = (
         },
         /** Only trusted contract code may associate derived bindings with a plan. */
         resolveExecutionPlan(flowId: number, resolved: ResolvedFlowPlan) {
-          const { plan: steps } = resolved;
-          const { flowsRunning } = this.state;
+          const { plan: steps, boundSteps } = resolved;
+          const { flowsRunning, sourceAccountId } = this.state;
+          const paysRecoveryAccount = values(boundSteps ?? {}).some(
+            bound => bound?.kind === 'recoveryPayout',
+          );
           const detail = flowsRunning.get(flowId);
           const { resolver, ...sync } = detail.sync;
           if (!resolver) {
             throw Fail`${q(`flow${flowId}`)} has already been resolved`;
           }
           try {
+            !(paysRecoveryAccount && sourceAccountId) ||
+              Fail`a portfolio with an EVM owner cannot pay the recovery account`;
             vetFlowPlanPlaces(
-              flowPlanContext(detail, !!this.state.sourceAccountId),
+              flowPlanContext(detail, !!sourceAccountId, paysRecoveryAccount),
               steps,
             );
           } catch (reason) {

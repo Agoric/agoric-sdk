@@ -34,7 +34,11 @@ import {
   type OrchestrationPowers,
   type OrchestrationTools,
 } from '@agoric/orchestration';
-import { sameEvmAddress } from '@agoric/orchestration/src/utils/address.js';
+import {
+  isEvmAddressShape,
+  parseAccountId,
+  sameEvmAddress,
+} from '@agoric/orchestration/src/utils/address.js';
 import {
   PortfolioAutoFeaturesShape,
   type ChainTokenMetadata,
@@ -138,6 +142,23 @@ export const makeEip155ChainIdToAxelarChain = (
     }
   }
   return harden(chainIdToChainName);
+};
+
+/**
+ * Reject a wind-down recovery account that `startWindDown` couldn't pay: it
+ * must be an EVM account on a chain with a portfolio account.
+ */
+export const assertWindDownRecoveryAccount = (
+  accountId: AccountId,
+  chainIdToAxelarChain: ReturnType<typeof makeEip155ChainIdToAxelarChain>,
+) => {
+  const { namespace, reference, accountAddress } = parseAccountId(accountId);
+  namespace === 'eip155' ||
+    Fail`wind-down recovery account must be an eip155 account: ${q(accountId)}`;
+  Object.hasOwn(chainIdToAxelarChain, reference) ||
+    Fail`wind-down recovery account chain ${q(reference)} is not supported`;
+  isEvmAddressShape(accountAddress) ||
+    Fail`wind-down recovery account has a malformed address: ${q(accountId)}`;
 };
 
 const extractContractAddresses = <T extends keyof EVMContractAddresses>(
@@ -391,6 +412,12 @@ export type PortfolioPrivateArgs = OrchestrationPowers & {
   'features.experimentalSwap'?: boolean;
   /** Grant existing planner holders authority to unwind portfolios and pay EVM owners. */
   'features.windDown'?: boolean;
+  /**
+   * Full CAIP-10 EVM account (e.g. `eip155:42161:0x…`) that wind-down
+   * `withdraw` flows pay for portfolios without an EVM owner, for off-chain
+   * reimbursement. Without it, those portfolios can't be paid out.
+   */
+  windDownRecoveryAccount?: AccountId;
   // Keep new private args optional: seemingly small breaking changes in
   // startup configuration often turn out to be expensive across upgrade,
   // bootstrap, and test paths.
@@ -431,6 +458,7 @@ export const privateArgsShape: TypedPattern<PortfolioPrivateArgs> =
       postalService: M.remotable('PostalService'),
       postalServiceInstance: M.remotable('PostalServiceInstance'),
       observationAttestor: M.string(),
+      windDownRecoveryAccount: M.string(),
     },
     {},
   );
@@ -533,6 +561,7 @@ export const contract = async (
     postalService,
     postalServiceInstance,
     observationAttestor,
+    windDownRecoveryAccount,
   } = privateArgs;
   const { brands } = zcf.getTerms();
   const { orchestrateAll, zoeTools, chainHub, vowTools } = tools;
@@ -557,6 +586,13 @@ export const contract = async (
     eip155ChainIdToAxelarChain,
     contracts,
   );
+
+  // Reject a bad recovery account at startup rather than at payout time.
+  windDownRecoveryAccount === undefined ||
+    assertWindDownRecoveryAccount(
+      windDownRecoveryAccount,
+      eip155ChainIdToAxelarChain,
+    );
 
   const proposalShapes = makeProposalShapes(brands.USDC, brands.Access);
   const offerArgsShapes = makeOfferArgsShapes(brands.USDC);
@@ -606,6 +642,7 @@ export const contract = async (
         contractAccount: addr.value,
         depositFactoryAddresses,
         ...(evmRemoteAccountConfig ? { evmRemoteAccountConfig } : {}),
+        ...(windDownRecoveryAccount && { windDownRecoveryAccount }),
       } satisfies StatusFor['contract']),
     );
     trace('published contractAccount', addr.value);
@@ -825,11 +862,19 @@ export const contract = async (
     deliverDelegation,
     verifyPortfolioObservations,
     timerService,
-    windDown: contractFeatures.windDown === true,
-    windDownConfig: {
-      ...defaultFlowConfig,
-      features: { ...defaultFlowConfig?.features, experimentalSwap: true },
-    },
+    windDown:
+      contractFeatures.windDown === true
+        ? {
+            config: {
+              ...defaultFlowConfig,
+              features: {
+                ...defaultFlowConfig?.features,
+                experimentalSwap: true,
+              },
+            },
+            recoveryAccountId: windDownRecoveryAccount,
+          }
+        : undefined,
   });
 
   /**

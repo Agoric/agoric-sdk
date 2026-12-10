@@ -5610,3 +5610,120 @@ for (const [src, field] of [
     );
   });
 }
+
+test('wind-down recovery payout transfers USDC to the recovery account', async t => {
+  const amount = AmountMath.make(USDC, 2_000_000n);
+  const fee = AmountMath.make(BLD, 100n);
+  const recoveryAddress = '0x5050505050505050505050505050505050505050';
+  const recoveryAccountId = `eip155:42161:${recoveryAddress}` as const;
+
+  const { orch, ctx, offer, txResolver } = mocks({}, {});
+  const { log } = offer;
+  // A portfolio without an EVM owner
+  const kit = await ctx.makePortfolioKit();
+  t.is(kit.reader.getSourceAccountId(), undefined);
+
+  const started = kit.manager.startFlow({
+    type: 'withdraw',
+    amount,
+    toChain: 'Arbitrum',
+  });
+  kit.manager.resolveExecutionPlan(
+    started.flowId,
+    harden({
+      plan: [{ src: '@Arbitrum', dest: '-Arbitrum', amount, fee }],
+      boundSteps: {
+        0: { kind: 'recoveryPayout', accountId: recoveryAccountId },
+      },
+    }),
+  );
+  const flowP = executePlan(orch, ctx, offer.seat, {}, kit, undefined, started);
+  await Promise.all([flowP, txResolver.settleUntil(flowP)]);
+
+  const transfers = log
+    .filter((e: any) => e._method === 'transfer' && e.opts?.memo)
+    .flatMap((e: any) => {
+      try {
+        return decodeMultiCalls(e.opts.memo).calls;
+      } catch {
+        return [];
+      }
+    })
+    .filter(
+      call =>
+        call.target.toLowerCase() === contractsMock.Arbitrum.usdc.toLowerCase(),
+    )
+    .map(({ data }) => decodeFunctionData({ abi: erc20ABI, data }));
+  t.deepEqual(
+    transfers.map(({ functionName, args }) => [
+      functionName,
+      (args[0] as string).toLowerCase(),
+      args[1],
+    ]),
+    [['transfer', recoveryAddress, amount.value]],
+  );
+  t.falsy(log.find((entry: any) => entry._method === 'fail'));
+});
+
+test('a portfolio with an EVM owner never pays the recovery account', async t => {
+  const amount = AmountMath.make(USDC, 2_000_000n);
+  const { orch, ctx, offer } = mocks({}, {});
+  const kit = await ctx.makePortfolioKit({
+    sourceAccountId: 'eip155:42161:0x1234567890AbcdEF1234567890aBcdef12345678',
+  });
+  const started = kit.manager.startFlow({
+    type: 'withdraw',
+    amount,
+    toChain: 'Arbitrum',
+  });
+  const flowP = executePlan(orch, ctx, offer.seat, {}, kit, undefined, started);
+  t.throws(
+    () =>
+      kit.manager.resolveExecutionPlan(
+        started.flowId,
+        harden({
+          plan: [{ src: '@Arbitrum', dest: '-Arbitrum', amount }],
+          boundSteps: {
+            0: {
+              kind: 'recoveryPayout',
+              accountId:
+                'eip155:42161:0x5050505050505050505050505050505050505050',
+            },
+          },
+        }),
+      ),
+    { message: /EVM owner cannot pay the recovery account/ },
+  );
+  await t.throwsAsync(flowP, {
+    message: /EVM owner cannot pay the recovery account/,
+  });
+});
+
+test('a recovery payout binding fits only a same-chain payout', async t => {
+  const amount = AmountMath.make(USDC, 2_000_000n);
+  const accountId = 'eip155:42161:0x5050505050505050505050505050505050505050';
+  for (const src of ['@noble', '@Base'] as const) {
+    const { orch, ctx, offer } = mocks({}, {});
+    const kit = await ctx.makePortfolioKit();
+    const started = kit.manager.startFlow({
+      type: 'withdraw',
+      amount,
+      toChain: 'Arbitrum',
+    });
+    kit.manager.resolveExecutionPlan(
+      started.flowId,
+      harden({
+        plan: [{ src, dest: '-Arbitrum', amount }],
+        boundSteps: { 0: { kind: 'recoveryPayout', accountId } },
+      }),
+    );
+    await t.throwsAsync(
+      executePlan(orch, ctx, offer.seat, {}, kit, undefined, started),
+      {
+        message:
+          'recovery payout must be a positive same-chain transfer at movement 0',
+      },
+      src,
+    );
+  }
+});

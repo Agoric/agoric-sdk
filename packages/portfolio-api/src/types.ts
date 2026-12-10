@@ -773,6 +773,8 @@ export type StatusFor = {
       factoryAddresses: Partial<Record<AxelarChain, AccountId>>;
       currentRouterAddresses: Partial<Record<AxelarChain, AccountId>>;
     };
+    /** Payee of wind-down withdrawals for portfolios without an EVM owner */
+    windDownRecoveryAccount?: AccountId;
   };
   features: {
     agenticPlanning?: boolean;
