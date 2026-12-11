@@ -78,7 +78,7 @@ export const ymaxMachine = {
             },
             'transaction.wind_down': {
               description:
-                'Planner-initiated wind-down (startWindDown) records the flow and its steps together; no separate planning round',
+                "Planner-initiated wind-down (startWindDown) records the flow and its steps together; no separate planning round. Unlike other flows, it may start while the portfolio has a running flow, so a stuck flow doesn't block the exit; the wind-down tool must check for active flows before starting one.",
               target: 'planned',
             },
           },
