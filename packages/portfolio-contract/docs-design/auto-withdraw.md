@@ -84,6 +84,10 @@ The caller selects the published flow type:
 | `claimRewards` | Claim and swap rewards only | EVM and Cosmos |
 | `withdraw` | Rebalance operations plus a positive payout to the authenticated owner, or to the recovery account | EVM, or Cosmos with a recovery account |
 
+Unlike other flows, a wind-down flow may start while the portfolio has a running
+flow, so that a stuck flow doesn't block the exit. The wind-down tool checks for
+active flows itself before starting one.
+
 Only `withdraw` derives `toChain`, from `sourceAccountId` or else the recovery
 account, and records the summed payout amount. Payout places are rejected in both other types. Every type rejects
 instrument destinations, seats, and deposit places (`+Chain`, including

@@ -1337,7 +1337,9 @@ export const preparePortfolioKit = (
               };
             }
           }
-          insistLatestFlowFinished(this.state);
+          // Unlike other flows, a wind-down flow may start while an earlier
+          // flow still runs: a stuck flow must not block the exit. The
+          // wind-down tool checks for active flows itself.
           const startedFlow = manager.startFlow(detail);
           planner.submitVersion(
             syncState.policyVersion,
