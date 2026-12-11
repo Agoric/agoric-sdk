@@ -53,7 +53,7 @@ export const ymaxMachine = {
       states: {
         transaction_defined: {
           description:
-            'User specifies their portfolio offer in a transaction (usually in the Ymax web UI). After a wind-down upgrade opts in, a holder of the planner capability may initiate a rebalance, reward claim, or EVM owner withdrawal without an owner offer or delegation.',
+            'User specifies their portfolio offer in a transaction (usually in the Ymax web UI). After a wind-down upgrade opts in, a holder of the planner capability may initiate a rebalance, reward claim, or withdrawal without an owner offer or delegation. A withdrawal pays the EVM owner, or for a portfolio without one, the configured wind-down recovery account.',
           meta: {
             row: 'Cosmos Realm',
           },
