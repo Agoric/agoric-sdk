@@ -19,9 +19,10 @@
  * token, stuck or not) is held back unless `allowNonCash` is set, so that
  * each owner gets one payout. Positions the exit phase leaves as dust, and
  * reward tokens the swap phase leaves as dust, don't count: they would never
- * be turned into cash. USDC in the Noble account moves to the payout chain by
- * CCTP (v1, from Noble) with the other transfers, when it is at least the
- * route's minimum (1 USDC). USDC in the Agoric account is only reported.
+ * be turned into cash. USDC in the Agoric account moves to the Noble account
+ * by IBC, and from there, with Noble's own, to the payout chain by CCTP (v1,
+ * from Noble), alongside the other transfers, when the two together are at
+ * least the route's minimum (1 USDC).
  * Without a recovery account, cosmos-owned portfolios are not paid. The
  * contract creates the portfolio's account on the recovery chain if it has
  * none, as the first transfer there runs. It refuses a payout while an
@@ -68,7 +69,7 @@ export type WithdrawPlanArgs = {
   rewardTokens: RewardTokenBalance[];
   /**
    * USDC in the Agoric and Noble accounts, by place; undefined if it couldn't
-   * be read. Noble's moves to the payout chain; Agoric's is only reported.
+   * be read. Both move to the payout chain through Noble.
    */
   cosmosCash: Record<string, Uusd | undefined>;
   chains: Record<string, ChainConditions>;
@@ -208,6 +209,19 @@ export const planWithdrawPhase = (
       }
     }
     const last = steps.length - 1;
+    // The transfers run at once, except Noble's CCTP, which waits for the
+    // Agoric cash it carries; the payout waits for all of them.
+    const ibcIndex = steps.findIndex(st => st.src === '@agoric');
+    const cctpFromNobleIndex = steps.findIndex(st => st.src === '@noble');
+    const order: [number, number[]][] =
+      last > 0
+        ? [
+            ...(ibcIndex >= 0 && cctpFromNobleIndex >= 0
+              ? [[cctpFromNobleIndex, [ibcIndex]] as [number, number[]]]
+              : []),
+            [last, [...Array(last).keys()]],
+          ]
+        : [];
     return harden({
       portfolioKey,
       portfolioId,
@@ -220,10 +234,7 @@ export const planWithdrawPhase = (
       ...(payoutChain && payee && { payee }),
       ready,
       steps,
-      // The transfers run at once; the payout waits for all of them.
-      ...(last > 0 && {
-        order: [[last, [...Array(last).keys()]]] as [number, number[]][],
-      }),
+      ...(last > 0 && { order }),
       holdings: [],
       decisions,
       moveUusd,
@@ -238,16 +249,15 @@ export const planWithdrawPhase = (
     : !payoutChain
       ? `unknown payout chain for ${payee}`
       : undefined;
-  for (const [place, uusd] of Object.entries(cosmosCash)) {
-    // Noble's cash is paid out with the rest, unless nothing is.
-    if (place === '@noble' && !noPayout) continue;
+  // Agoric and Noble cash is paid out with the rest, unless nothing is.
+  for (const [place, uusd] of noPayout ? Object.entries(cosmosCash) : []) {
     if (uusd === undefined || uusd < ACCOUNT_DUST_EPSILON) continue;
     decisions.push({
       place,
       chain: place.slice(1),
       balanceUusd: uusd,
       action: 'report-only',
-      reason: place === '@noble' ? noPayout : 'Agoric cash is not paid out',
+      reason: noPayout,
     });
   }
 
@@ -372,40 +382,69 @@ export const planWithdrawPhase = (
     transfers.push({ chain, uusd, decision });
   }
 
-  // Noble's USDC goes by CCTP from Noble, which spends no EVM gas.
-  if (Object.hasOwn(cosmosCash, '@noble')) {
-    const uusd = cosmosCash['@noble'];
+  // Agoric's USDC goes to Noble by IBC, then with Noble's own by CCTP from
+  // Noble: neither spends EVM gas.
+  /** Agoric's USDC, when it goes through Noble. */
+  let viaNoble: { uusd: Uusd; decision: PositionDecision } | undefined;
+  const cosmosPlaces = ['@agoric', '@noble'].filter(p =>
+    Object.hasOwn(cosmosCash, p),
+  );
+  if (cosmosPlaces.length) {
+    const unread = cosmosPlaces.filter(p => cosmosCash[p] === undefined);
+    const agoricUusd = cosmosCash['@agoric'] ?? 0n;
+    const nobleUusd = cosmosCash['@noble'] ?? 0n;
+    const moves = (uusd: Uusd) => uusd >= ACCOUNT_DUST_EPSILON;
+    const cosmosTotal =
+      (moves(agoricUusd) ? agoricUusd : 0n) +
+      (moves(nobleUusd) ? nobleUusd : 0n);
     const routeMin = cctpFromNobleMin(payout);
-    if (uusd === undefined) {
-      cashDecision('noble', uusd, 'deferred', 'balance not read');
-      waiting.push('@noble balance not read');
-    } else if (uusd < ACCOUNT_DUST_EPSILON) {
-      if (uusd > 0n) cashDecision('noble', uusd, 'dust', 'below dust epsilon');
-    } else if (routeMin === undefined) {
-      cashDecision('noble', uusd, 'report-only', `no CCTP route to ${payout}`);
-    } else {
-      const minUusd = bigintMax(
-        thresholds.minUusd,
-        ACCOUNT_DUST_EPSILON,
-        routeMin,
-      );
-      if (uusd < minUusd) {
-        cashDecision(
-          'noble',
-          uusd,
-          'dust',
-          `below ${formatUsd(minUusd)} (CCTP minimum)`,
-        );
-      } else {
-        const decision = cashDecision(
-          'noble',
-          uusd,
-          'transfer',
-          `CCTP to ${payout}`,
-        );
-        decision.takeUusd = uusd;
-        transfers.push({ chain: 'noble', uusd, decision });
+    const minUusd = bigintMax(
+      thresholds.minUusd,
+      ACCOUNT_DUST_EPSILON,
+      routeMin ?? 0n,
+    );
+    const each = (action: PositionDecision['action'], reason: string) => {
+      for (const p of cosmosPlaces) {
+        const uusd = cosmosCash[p];
+        if (uusd !== undefined && uusd > 0n) {
+          cashDecision(p.slice(1), uusd, action, reason);
+        }
       }
+    };
+    if (unread.length) {
+      for (const p of unread)
+        cashDecision(p.slice(1), undefined, 'deferred', 'balance not read');
+      waiting.push(...unread.map(p => `${p} balance not read`));
+    } else if (cosmosTotal === 0n) {
+      each('dust', 'below dust epsilon');
+    } else if (routeMin === undefined) {
+      each('report-only', `no CCTP route from Noble to ${payout}`);
+    } else if (cosmosTotal < minUusd) {
+      each(
+        'dust',
+        `Agoric and Noble hold ${formatUsd(cosmosTotal)}, below ${formatUsd(minUusd)} (CCTP minimum)`,
+      );
+    } else {
+      if (moves(agoricUusd)) {
+        const decision = cashDecision(
+          'agoric',
+          agoricUusd,
+          'transfer',
+          `IBC to Noble, then CCTP to ${payout}`,
+        );
+        decision.takeUusd = agoricUusd;
+        viaNoble = { uusd: agoricUusd, decision };
+      } else if (agoricUusd > 0n) {
+        cashDecision('agoric', agoricUusd, 'dust', 'below dust epsilon');
+      }
+      const decision = cashDecision(
+        'noble',
+        nobleUusd,
+        'transfer',
+        `CCTP to ${payout}`,
+      );
+      decision.takeUusd = cosmosTotal;
+      transfers.push({ chain: 'noble', uusd: cosmosTotal, decision });
     }
   }
 
@@ -415,7 +454,7 @@ export const planWithdrawPhase = (
   }
   /** Hold back the whole payout, leaving the cash where it is. */
   const holdBack = (action: PositionDecision['action'], reason: string) => {
-    for (const t of transfers) {
+    for (const t of viaNoble ? [...transfers, viaNoble] : transfers) {
       t.decision.action = action;
       t.decision.reason = reason;
       delete t.decision.takeUusd;
@@ -468,6 +507,15 @@ export const planWithdrawPhase = (
     return finish();
   }
 
+  if (viaNoble) {
+    steps.push({
+      src: '@agoric',
+      dest: '@noble',
+      amount: viaNoble.uusd,
+      // IBC: no GMP fee
+      fee: 0n,
+    });
+  }
   for (const t of transfers) {
     steps.push({
       src: `@${t.chain}`,

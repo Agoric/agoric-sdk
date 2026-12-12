@@ -281,14 +281,7 @@ test('a transfer alone makes a payout', t => {
   t.is(p.decisions.find(d => d.place === '@Arbitrum')?.takeUusd, usd(20));
 });
 
-test('agoric cash and unpayable cosmos owners are only reported', t => {
-  const withCosmosCash = plan({
-    balances: { '@Arbitrum': usd(50) },
-    cosmosCash: { '@agoric': usd(3) },
-  });
-  t.is(withCosmosCash.steps.length, 1);
-  t.true(withCosmosCash.flags.some(f => f.startsWith('@agoric cash')));
-
+test('unpayable cosmos owners are only reported', t => {
   const cosmosOwned = plan({
     status: status({ sourceAccountId: undefined }),
     payoutChain: undefined,
@@ -401,7 +394,7 @@ test('Noble USDC of at least 1 USDC moves by CCTP with the transfers', t => {
     dest === 'Arbitrum' || dest === 'Base' ? usd(1) : undefined;
   const p = plan({
     balances: { '@Arbitrum': usd(50), '@Base': usd(20) },
-    cosmosCash: { '@noble': usd(2.4), '@agoric': usd(3) },
+    cosmosCash: { '@noble': usd(2.4) },
     cctpFromNobleMin,
   });
   t.deepEqual(
@@ -417,7 +410,6 @@ test('Noble USDC of at least 1 USDC moves by CCTP with the transfers', t => {
   t.is(p.steps[1].fee, BLD_PER_STEP_UBLD);
   t.deepEqual(p.order, [[2, [0, 1]]]);
   t.deepEqual(stepChains(p.steps[1]), ['Arbitrum']);
-  t.true(p.flags.some(f => f.startsWith('@agoric cash not paid out')));
   t.false(p.flags.some(f => f.startsWith('@noble cash')));
 
   // Under the 1 USDC minimum, Noble's cash stays.
@@ -463,6 +455,76 @@ test('Noble USDC of at least 1 USDC moves by CCTP with the transfers', t => {
   });
   t.deepEqual(unpaid.steps, []);
   t.is(unpaid.decisions[0].action, 'report-only');
+});
+
+test('Agoric USDC goes to Noble by IBC, then on by CCTP with Noble', t => {
+  const cctpFromNobleMin = () => usd(1);
+  const p = plan({
+    balances: { '@Arbitrum': usd(50), '@Base': usd(20) },
+    cosmosCash: { '@agoric': usd(3), '@noble': usd(0.5) },
+    cctpFromNobleMin,
+  });
+  t.deepEqual(
+    p.steps.map(s => `${s.src}->${s.dest} ${s.amount} ${s.fee}`),
+    [
+      `@agoric->@noble ${usd(3)} 0`,
+      `@Base->@Arbitrum ${usd(20)} ${BLD_PER_STEP_UBLD}`,
+      `@noble->@Arbitrum ${usd(3.5)} ${BLD_PER_STEP_UBLD}`,
+      `@Arbitrum->-Arbitrum ${usd(73.5)} ${BLD_PER_STEP_UBLD}`,
+    ],
+  );
+  t.deepEqual(p.order, [
+    [2, [0]],
+    [3, [0, 1, 2]],
+  ]);
+  t.deepEqual(stepChains(p.steps[0]), []);
+  const action = (place: string) =>
+    p.decisions.find(d => d.place === place)?.action;
+  t.is(action('@agoric'), 'transfer');
+  t.is(action('@noble'), 'transfer');
+
+  // Agoric alone, without a Noble balance, still goes through Noble.
+  const agoricOnly = plan({
+    status: status({ sourceAccountId: undefined }),
+    payoutChain: 'Base',
+    recoveryAccountId: RECOVERY,
+    cosmosCash: { '@agoric': usd(6.11) },
+    cctpFromNobleMin,
+  });
+  t.deepEqual(
+    agoricOnly.steps.map(s => `${s.src}->${s.dest} ${s.amount}`),
+    [
+      `@agoric->@noble ${usd(6.11)}`,
+      `@noble->@Base ${usd(6.11)}`,
+      `@Base->-Base ${usd(6.11)}`,
+    ],
+  );
+  t.deepEqual(agoricOnly.order, [
+    [1, [0]],
+    [2, [0, 1]],
+  ]);
+
+  // The 1 USDC minimum applies to the two together.
+  const small = plan({
+    balances: { '@Arbitrum': usd(50) },
+    cosmosCash: { '@agoric': usd(0.5), '@noble': usd(0.4) },
+    cctpFromNobleMin,
+  });
+  t.deepEqual(
+    small.steps.map(s => s.src),
+    ['@Arbitrum'],
+  );
+  t.is(small.decisions.find(d => d.place === '@agoric')?.action, 'dust');
+
+  // A held-back payout leaves Agoric's cash too.
+  const held = plan({
+    balances: { '@Arbitrum': usd(50) },
+    cosmosCash: { '@agoric': usd(3) },
+    chains: { Arbitrum: spikedChain() },
+    cctpFromNobleMin,
+  });
+  t.deepEqual(held.steps, []);
+  t.is(held.decisions.find(d => d.place === '@agoric')?.action, 'deferred');
 });
 
 test('a running flow makes the portfolio busy', t => {

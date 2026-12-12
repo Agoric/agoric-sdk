@@ -48,7 +48,11 @@ import { parseArgs } from 'node:util';
 
 import { MsgWalletSpendAction } from '@agoric/cosmic-proto/agoric/swingset/msgs.js';
 import { TxRaw } from '@agoric/cosmic-proto/cosmos/tx/v1beta1/tx.js';
-import { BroadcastTxError, SigningStargateClient } from '@cosmjs/stargate';
+import {
+  BroadcastTxError,
+  SigningStargateClient,
+  StargateClient,
+} from '@cosmjs/stargate';
 import { toAccAddress } from '@cosmjs/stargate/build/queryclient/utils.js';
 import { Contract, FetchRequest, JsonRpcProvider, Network } from 'ethers';
 
@@ -205,10 +209,10 @@ Phases (--phase, for report and next; submit reads it from the file):
   withdraw
         pay the USDC in the EVM accounts out to the EVM owner, on the chain
         the portfolio was opened from, moving other chains' USDC there by
-        CCTPv2 in the same flow, and Noble's USDC by CCTP (at least 1 USDC);
+        CCTPv2 in the same flow, and Agoric's and Noble's USDC through
+        Noble by CCTP (at least 1 USDC);
         a cosmos-owned portfolio is paid to the contract's recovery account
-        instead, on its chain, if the contract has one; Agoric USDC is only
-        reported`;
+        instead, on its chain, if the contract has one`;
 
 // ----- environment (ambient authority stays in this entrypoint) -----
 
@@ -1189,6 +1193,56 @@ const getNobleUsdc = async (status: {
   return undefined;
 };
 
+let agoricUsdcP: Promise<{ denom: string; client: StargateClient }> | undefined;
+/** The USDC denom on Agoric, and a read-only client for bank balances. */
+const getAgoricUsdcReader = () => {
+  agoricUsdcP ??= (async () => {
+    const vbankAsset = (
+      walletUtils.agoricNames as unknown as {
+        vbankAsset: Record<string, { issuerName: string }>;
+      }
+    ).vbankAsset;
+    const denom = Object.entries(vbankAsset).find(
+      ([_d, a]) => a.issuerName === 'USDC',
+    )?.[0];
+    if (!denom) throw Error('no USDC vbank asset');
+    const client = await StargateClient.connect(networkConfig.rpcAddrs[0]);
+    return { denom, client };
+  })();
+  return agoricUsdcP;
+};
+
+/**
+ * The USDC in the portfolio's Agoric account, read on chain: 0n without an
+ * account, undefined if it couldn't be read.
+ */
+const getAgoricUsdc = async (status: {
+  accountIdByChain: Record<string, string>;
+}): Promise<bigint | undefined> => {
+  const accountId = status.accountIdByChain.agoric;
+  if (!accountId) return 0n;
+  // The same rate-limited RPC node as vstorage: share its spacing.
+  for (let attempt = 1; ; attempt += 1) {
+    await vstorageSlot();
+    try {
+      const { denom, client } = await getAgoricUsdcReader();
+      const { amount } = await client.getBalance(
+        accountId.split(':')[2],
+        denom,
+      );
+      return BigInt(amount);
+    } catch (err) {
+      const message = redact(String(err?.message));
+      if (attempt < 5 && /\b429\b/.test(message)) {
+        await delay(2_000 * attempt);
+        continue;
+      }
+      console.warn(`could not read the USDC of ${accountId}: ${message}`);
+      return undefined;
+    }
+  }
+};
+
 /** USDC as uusd; undefined when YDS couldn't value it (null). */
 const toUusd = (usdc: number | null | undefined) =>
   typeof usdc === 'number' && Number.isFinite(usdc)
@@ -1197,7 +1251,7 @@ const toUusd = (usdc: number | null | undefined) =>
 
 /**
  * The portfolio's balances as YDS last saw them, in uusd: only for what the
- * tool doesn't read on chain (Agoric and Noble accounts, non-EVM positions).
+ * tool doesn't read on chain (non-EVM positions).
  */
 const getYdsSnapshot = async (portfolioKey: string) => {
   const { data } = await getJson<{
@@ -1250,14 +1304,21 @@ const planPortfolio = async (
     status.sourceAccountId ?? recoveryAccountId,
   );
   if (phase === 'withdraw') {
-    const [onChain, shareHoldings, snapshot, rewardTokens, nobleUsdc] =
-      await Promise.all([
-        getPrincipalBalances(status),
-        getShareHoldings(status),
-        getYdsSnapshot(portfolioKey),
-        getRewardTokenBalances(status),
-        getNobleUsdc(status),
-      ]);
+    const [
+      onChain,
+      shareHoldings,
+      snapshot,
+      rewardTokens,
+      agoricUsdc,
+      nobleUsdc,
+    ] = await Promise.all([
+      getPrincipalBalances(status),
+      getShareHoldings(status),
+      getYdsSnapshot(portfolioKey),
+      getRewardTokenBalances(status),
+      getAgoricUsdc(status),
+      getNobleUsdc(status),
+    ]);
     const balances: Record<string, bigint | undefined> = { ...onChain };
     for (const [place, { valueUusd }] of Object.entries(shareHoldings)) {
       balances[place] = valueUusd;
@@ -1302,10 +1363,9 @@ const planPortfolio = async (
         payoutChain,
       }).map(t => swapKey(t.chain, t.tokenId)),
     );
-    // Noble's USDC is paid out, so it is read on chain; Agoric's is only
-    // reported, as YDS last saw it.
+    // Agoric's and Noble's USDC is paid out, so it is read on chain.
     const cosmosCash: Record<string, bigint | undefined> = {
-      ...(snapshot.accounts.agoric && { '@agoric': snapshot.accounts.agoric }),
+      ...(status.accountIdByChain.agoric && { '@agoric': agoricUsdc }),
       ...(status.accountIdByChain.noble && { '@noble': nobleUsdc }),
     };
     return {
@@ -1937,7 +1997,8 @@ const cmdSubmit = async (
   const steps = fresh.steps.map(({ amount, fee, ...rest }) => ({
     ...rest,
     amount: AmountMath.make(USDC, amount),
-    fee: AmountMath.make(BLD, fee),
+    // An IBC step pays no GMP fee.
+    ...(fee > 0n && { fee: AmountMath.make(BLD, fee) }),
   }));
   const observations = {
     balances: {},
