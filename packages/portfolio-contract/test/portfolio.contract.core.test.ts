@@ -695,3 +695,19 @@ test('contracts must list each pool address under its own chain', t => {
     },
   );
 });
+
+test('wind-down recovery account is checked at startup and published', async t => {
+  const recovery = 'eip155:42161:0x5050505050505050505050505050505050505050';
+  const { common } = await deploy(t, { windDownRecoveryAccount: recovery });
+  await eventLoopIteration();
+  const values = common.bootstrap.storage.getDeserialized(ROOT_STORAGE_PATH);
+  t.like(values.at(-1), { windDownRecoveryAccount: recovery });
+
+  await t.throwsAsync(
+    deploy(t, {
+      windDownRecoveryAccount:
+        'eip155:999999:0x5050505050505050505050505050505050505050',
+    }),
+    { message: /wind-down recovery account chain "999999" is not supported/ },
+  );
+});

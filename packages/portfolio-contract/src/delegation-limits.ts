@@ -21,6 +21,7 @@ import {
   isInterChainAccountRef,
   isPortfolioBalancePlaceRef,
 } from '@agoric/portfolio-api/src/type-guards.js';
+import type { AccountId } from '@agoric/orchestration';
 import type { Address as EvmAddress } from 'abitype';
 import { b, Fail, q } from '@endo/errors';
 import { getPrincipalWithdrawalProtocol } from './principal-withdrawal.ts';
@@ -466,6 +467,15 @@ export type BoundStep =
           /** Observed underlying quantity; zero skips an already empty position. */
           amount: bigint;
           minimumProceeds?: bigint;
+        }
+      | {
+          /**
+           * Pay this `@Chain -> -Chain` step to the wind-down recovery
+           * account: the portfolio has no EVM owner. Only `startWindDown`
+           * binds it.
+           */
+          kind: 'recoveryPayout';
+          accountId: AccountId;
         }
     >
   | RewardBoundStep;

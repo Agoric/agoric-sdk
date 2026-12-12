@@ -24,10 +24,40 @@ delegated-agent clients do not expose this operation. Review planner capability
 custody before enabling it.
 
 Cosmos-owned portfolios can unwind positions and claim or swap rewards into their
-own accounts. Payouts require an EVM portfolio with an authenticated
-`sourceAccountId`; Cosmos owners must first use the existing owner-initiated EVM
-conversion path to receive payouts through this operation. Automatic payouts to
-Cosmos owners are a separate extension.
+own accounts. Owner payouts require an EVM portfolio with an authenticated
+`sourceAccountId`; Cosmos owners can use the existing owner-initiated EVM
+conversion path to receive payouts through this operation.
+
+### Recovery account for Cosmos-owned portfolios
+
+Cosmos-owned portfolios can't be paid on Agoric: CCTP v1 burns on EVM chains have
+stopped. The optional private argument `windDownRecoveryAccount`, a full CAIP-10
+EVM account such as `eip155:42161:0x…`, lets `withdraw` wind-down flows of
+portfolios without an EVM owner pay that account instead, for off-chain
+reimbursement. Without it, those flows are rejected.
+
+- Startup rejects an account that isn't `eip155`, is on an unsupported chain, or
+  has a malformed address. The chain is part of the account because the
+  recipient may be a smart wallet that exists on that chain only.
+- The contract publishes it as `windDownRecoveryAccount` in its own vstorage
+  record, next to `contractAccount`.
+- Only `startWindDown` withdrawals can pay it: they bind each payout step to the
+  recovery account, as a `recoveryPayout` execution binding. Owner-initiated
+  flows never can, and portfolios with an EVM owner always pay their owner.
+- A recovery payout `-R` comes only from the portfolio's own account `@R` on the
+  recovery chain R. Funds elsewhere move there first through ordinary steps, such
+  as CCTPv2 `@Base -> @Arbitrum` or CCTP `@noble -> @Arbitrum`; the account on R is
+  created if needed.
+- A `withdraw` is rejected while an owner transfer to EVM is pending, and the
+  flow fails if the portfolio has an EVM owner when its movements are queued,
+  as it starts executing. This is best effort: an owner transfer started after
+  the flow, and completed once its movements are queued, doesn't stop the
+  payout, even though account creation and earlier transfers run first. The
+  recovery account is then paid for a portfolio that has an EVM owner, and the
+  owner is reimbursed off-chain like other recovery payouts. A check just
+  before the payout is sent, an extra call that only recovery payouts would
+  make, would narrow that window; closing it would need coordination with the
+  owner transfer.
 
 The contract controller carries privateArgs forward to subsequent upgrades unless
 overridden. To disable operator withdrawals, override `"features.windDown": false`.
@@ -52,10 +82,10 @@ The caller selects the published flow type:
 | --- | --- | --- |
 | `rebalance` | Exit positions, move between portfolio accounts, claim and swap rewards | EVM and Cosmos |
 | `claimRewards` | Claim and swap rewards only | EVM and Cosmos |
-| `withdraw` | Rebalance operations plus a positive payout to the authenticated owner | EVM only |
+| `withdraw` | Rebalance operations plus a positive payout to the authenticated owner, or to the recovery account | EVM, or Cosmos with a recovery account |
 
-Only `withdraw` derives `toChain` from `sourceAccountId` and records the summed
-payout amount. Payout places are rejected in both other types. Every type rejects
+Only `withdraw` derives `toChain`, from `sourceAccountId` or else the recovery
+account, and records the summed payout amount. Payout places are rejected in both other types. Every type rejects
 instrument destinations, seats, and deposit places (`+Chain`, including
 `+agoric`). Reward
 claims and swaps require existing portfolio accounts, and instrument claims
@@ -137,7 +167,8 @@ do not replay a whole plan on the assumption it was atomic. A zero-minimum maxim
 withdrawal does not guarantee funds for a later transfer: reconcile its proceeds
 first. Dust may require another exact transfer or may be left deliberately.
 
-This change adds no durable portfolio fields or new flow type. It uses the existing
+This change adds no durable portfolio fields or new flow type. A recovery payee
+is recorded in the execution bindings of the flow that pays it. It uses the existing
 `rebalance`, `claimRewards`, and `withdraw` flows and existing execution bindings.
 Existing invocations retain their original arguments; new operator-initiated
 flows enable swaps through their flow configuration. Replay and interrupted-flow behavior still need validation

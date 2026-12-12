@@ -4,6 +4,7 @@ import { test } from '@agoric/zoe/tools/prepare-test-env-ava.js';
 import { makeIssuerKit } from '@agoric/ertp';
 import { makeFakeStorageKit } from '@agoric/internal/src/storage-test-utils.js';
 import { eventLoopIteration } from '@agoric/internal/src/testing-utils.js';
+import type { AccountId } from '@agoric/orchestration';
 import { makeFakeBoard } from '@agoric/vats/tools/board-utils.js';
 import { prepareVowTools } from '@agoric/vow';
 import type { ZCF } from '@agoric/zoe';
@@ -1396,7 +1397,11 @@ test('planner can reject a plan due to insufficient funds', async t => {
   }
 });
 
-const makeWindDownTest = (windDown = true, evmOwner = true) => {
+const makeWindDownTest = (
+  windDown = true,
+  evmOwner = true,
+  recoveryAccountId?: AccountId,
+) => {
   const zone = makeHeapZone();
   const vt = prepareVowTools(zone);
   const board = makeFakeBoard();
@@ -1413,10 +1418,11 @@ const makeWindDownTest = (windDown = true, evmOwner = true) => {
     portfoliosNode: storage.rootNode.makeChildNode('portfolios'),
     vowTools: vt,
     offerArgsShapes: makeOfferArgsShapes(USDC),
-    windDown,
-    windDownConfig,
+    windDown: windDown
+      ? { config: windDownConfig, recoveryAccountId }
+      : undefined,
     contracts: contractsMock,
-    eip155ChainIdToAxelarChain: { '42161': 'Arbitrum' },
+    eip155ChainIdToAxelarChain: { '42161': 'Arbitrum', '8453': 'Base' },
     executePlan: (_seat, _args, _kit, _detail, started, config) => {
       executionConfig = config;
       resolvedPlan = started!.stepsP;
@@ -1786,3 +1792,83 @@ for (const type of ['rebalance', 'claimRewards', 'withdraw'] as const) {
     );
   });
 }
+
+const recoveryAccount: AccountId =
+  'eip155:8453:0x5050505050505050505050505050505050505050';
+
+test('wind-down cosmos withdraw pays the recovery account from its chain', async t => {
+  const { planner, portfolio, getResolvedPlan, getStatus } = makeWindDownTest(
+    true,
+    false,
+    recoveryAccount,
+  );
+  const amount = { brand: USDC, value: 100n };
+  for (const src of ['@noble', '@Arbitrum'] as const) {
+    await t.throwsAsync(
+      planner.startWindDown(1, windDownSync, 'withdraw', [
+        { src, dest: '-Base', amount },
+      ]),
+      { message: /recovery payout to "-Base" must come from "@Base"/ },
+      src,
+    );
+  }
+  await t.throwsAsync(
+    planner.startWindDown(1, windDownSync, 'withdraw', exitPlan),
+    { message: '"-Arbitrum" does not match flow chain "Base"' },
+  );
+  t.notThrows(() => portfolio.reader.checkVersion(0, 0));
+
+  const plan = harden({
+    flow: [
+      { src: '@Arbitrum', dest: '@Base', amount, detail: { cctpVersion: 2n } },
+      { src: '@Base', dest: '-Base', amount },
+    ],
+    order: [[1, [0]]],
+  }) satisfies FundsFlowPlan;
+  t.is(await planner.startWindDown(1, windDownSync, 'withdraw', plan), 'flow1');
+  t.deepEqual(await getResolvedPlan(), {
+    plan,
+    boundSteps: {
+      1: { kind: 'recoveryPayout', accountId: recoveryAccount },
+    },
+  });
+  t.like((await getStatus()).flowsRunning, {
+    flow1: { type: 'withdraw', amount, toChain: 'Base' },
+  });
+});
+
+test('wind-down EVM withdraw pays the owner even with a recovery account', async t => {
+  const { planner, getResolvedPlan } = makeWindDownTest(
+    true,
+    true,
+    recoveryAccount,
+  );
+  await t.throwsAsync(
+    planner.startWindDown(1, windDownSync, 'withdraw', [
+      { src: '@Base', dest: '-Base', amount: { brand: USDC, value: 100n } },
+    ]),
+    { message: /does not match flow chain "Arbitrum"/ },
+  );
+  t.is(
+    await planner.startWindDown(1, windDownSync, 'withdraw', exitPlan),
+    'flow1',
+  );
+  t.deepEqual(await getResolvedPlan(), { plan: exitPlan, boundSteps: {} });
+});
+
+test('wind-down withdraw waits out a pending ownership transfer', async t => {
+  const { planner, portfolio } = makeWindDownTest(true, false, recoveryAccount);
+  const payout = harden([
+    { src: '@Base', dest: '-Base', amount: { brand: USDC, value: 100n } },
+  ]) satisfies MovementDesc[];
+  void portfolio.ownerTransfer.initiate(
+    '0x6060606060606060606060606060606060606060',
+    10n,
+    { absValue: 0n, timerBrand: {} as any },
+  );
+  await t.throwsAsync(
+    planner.startWindDown(1, windDownSync, 'withdraw', payout),
+    { message: /pending ownership transfer/ },
+  );
+  t.is(await planner.startWindDown(1, windDownSync, 'rebalance', []), 'flow1');
+});
