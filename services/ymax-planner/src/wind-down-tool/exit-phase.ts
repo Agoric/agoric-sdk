@@ -136,6 +136,28 @@ export type PortfolioStatusView = {
   flowsRunning?: Record<string, unknown>;
   /** The id of the latest flow, as `flow${flowCount}`. */
   flowCount?: number;
+  /** An owner transfer to EVM, while it awaits the new owner's acceptance. */
+  pendingOwnerTransfer?: { evmAddress: string };
+};
+
+/**
+ * What a reviewer should know about who the portfolio's payout goes to, when
+ * it isn't simply its EVM owner. Without an EVM owner (`sourceAccountId`), the
+ * contract pays the wind-down recovery account, if it has one, on that
+ * account's chain: then `payoutChain` is that chain.
+ */
+export const payeeFlag = (
+  status: Pick<PortfolioStatusView, 'sourceAccountId'>,
+  payoutChain: string | undefined,
+): string | undefined => {
+  if (status.sourceAccountId) {
+    return payoutChain
+      ? undefined
+      : `unknown payout chain for ${status.sourceAccountId}`;
+  }
+  return payoutChain
+    ? `cosmos-owned portfolio: paid to the recovery account on ${payoutChain}`
+    : 'cosmos-owned portfolio (no EVM owner)';
 };
 
 /**
@@ -264,8 +286,17 @@ export type PortfolioPhasePlan = {
   portfolioId: number;
   type: 'rebalance' | 'claimRewards' | 'withdraw';
   syncState: { policyVersion: number; rebalanceCount: number };
-  /** The chain the owner is paid on, if known. */
+  /**
+   * The chain the portfolio is paid out on, if known: that of its EVM owner,
+   * or of the recovery account for a cosmos-owned portfolio.
+   */
   payoutChain?: string;
+  /**
+   * The account a `withdraw` plan pays: the EVM owner (`sourceAccountId`), or
+   * the wind-down recovery account. Covered by the digest, so that a reviewer
+   * confirms it.
+   */
+  payee?: string;
   /** False while a flow of this portfolio is running. */
   ready: boolean;
   steps: PlainStep[];
@@ -423,8 +454,8 @@ export const planExitPhase = ({
   /** Observed share positions (Morpho vaults). */
   shareHoldings?: Partial<Record<string, ShareHolding>>;
   /**
-   * The chain the owner is paid on (that of `sourceAccountId`); undefined for
-   * a cosmos-owned portfolio, which has none yet.
+   * The chain the portfolio is paid out on: that of `sourceAccountId`, or of
+   * the recovery account for a cosmos-owned portfolio; undefined if neither.
    */
   payoutChain?: string;
   markets: Partial<Record<string, InstrumentMarket>>;
@@ -586,11 +617,8 @@ export const planExitPhase = ({
   const { ready, flag: flowFlag } = runningFlows(status);
   if (steps.length) {
     if (flowFlag) flags.push(flowFlag);
-    if (!status.sourceAccountId) {
-      flags.push('cosmos-owned portfolio (no EVM owner)');
-    } else if (!payoutChain) {
-      flags.push(`unknown payout chain for ${status.sourceAccountId}`);
-    }
+    const payee = payeeFlag(status, payoutChain);
+    if (payee) flags.push(payee);
     if (moveUusd >= thresholds.largeFlowUusd)
       flags.push(`large flow: ${formatUsd(moveUusd)}`);
     for (const d of decisions) {

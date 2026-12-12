@@ -135,6 +135,9 @@ export const compareWithConfirmed = (
     );
   }
   if (!fresh.ready) problems.push('a flow is running on this portfolio');
+  if (confirmed.payee !== fresh.payee) {
+    problems.push(`payee changed: ${confirmed.payee} -> ${fresh.payee}`);
+  }
   if (confirmed.type !== fresh.type) {
     problems.push(`flow type changed: ${confirmed.type} -> ${fresh.type}`);
   }

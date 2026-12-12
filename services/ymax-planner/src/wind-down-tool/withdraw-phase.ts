@@ -4,7 +4,10 @@
  *
  * Pure planning, like the other phases: every input is an observation passed
  * in. The contract pays an EVM owner only on the chain the portfolio was
- * opened from (`sourceAccountId`), so the flow:
+ * opened from (`sourceAccountId`). A cosmos-owned portfolio, which has no EVM
+ * owner, is paid to the contract's wind-down recovery account instead, if it
+ * has one, on that account's chain, for off-chain reimbursement (AGO-1851).
+ * Either way, the flow:
  *
  * - moves the USDC in the accounts on other EVM chains to the payout chain's
  *   account, by CCTPv2 (standard transfer, no fee), all at once;
@@ -17,7 +20,10 @@
  * each owner gets one payout. Positions the exit phase leaves as dust, and
  * reward tokens the swap phase leaves as dust, don't count: they would never
  * be turned into cash. USDC in the Agoric and Noble accounts is only
- * reported. Cosmos-owned portfolios have no EVM owner to pay.
+ * reported. Without a recovery account, cosmos-owned portfolios are not paid.
+The contract creates the portfolio's account on the recovery chain if it has
+none, as the first transfer there runs. It refuses a payout while an
+ownership transfer is pending.
  *
  * A chain's USDC is moved only when it is not dust: at least `gasMultiple`
  * times the gas of the transfer, at least the CCTPv2 minimum, and, with
@@ -61,7 +67,13 @@ export type WithdrawPlanArgs = {
   /** USDC in the Agoric and Noble accounts, by place: reported only. */
   cosmosCash: Record<string, Uusd>;
   chains: Record<string, ChainConditions>;
+  /** The chain of the payee: the EVM owner, or else the recovery account. */
   payoutChain?: string;
+  /**
+   * The contract's wind-down recovery account (CAIP-10), which it pays for a
+   * portfolio without an EVM owner. Undefined if it has none.
+   */
+  recoveryAccountId?: string;
   /**
    * The CCTPv2 minimum from one EVM chain to another, or undefined if there
    * is no such route.
@@ -138,9 +150,12 @@ export const planWithdrawPhase = (
     cosmosCash,
     chains,
     payoutChain,
+    recoveryAccountId,
     cctpV2Min,
     allowNonCash = false,
   } = args;
+  const payee = status.sourceAccountId ?? recoveryAccountId;
+  const paysRecovery = !status.sourceAccountId && !!recoveryAccountId;
   const thresholds = args.thresholds ?? DEFAULT_THRESHOLDS;
   const portfolioId = Number(portfolioKey.replace(/^portfolio/, ''));
   const decisions: PositionDecision[] = [];
@@ -151,6 +166,16 @@ export const planWithdrawPhase = (
     const { ready, flag: flowFlag } = runningFlows(status);
     const moveUusd = steps.length ? steps[steps.length - 1].amount : 0n;
     if (steps.length) {
+      if (paysRecovery) {
+        flags.unshift(
+          `pays the recovery account ${recoveryAccountId} on ${payoutChain}, for off-chain reimbursement: the portfolio has no EVM owner`,
+        );
+        if (!status.accountIdByChain[payoutChain!]) {
+          flags.push(
+            `the portfolio has no ${payoutChain} account: the first transfer creates it`,
+          );
+        }
+      }
       if (flowFlag) flags.unshift(flowFlag);
       if (moveUusd >= thresholds.largeFlowUusd) {
         flags.push(`large payout: ${formatUsd(moveUusd)}`);
@@ -181,6 +206,7 @@ export const planWithdrawPhase = (
         rebalanceCount: status.rebalanceCount,
       },
       ...(payoutChain && { payoutChain }),
+      ...(payoutChain && payee && { payee }),
       ready,
       steps,
       // The transfers run at once; the payout waits for all of them.
@@ -246,10 +272,10 @@ export const planWithdrawPhase = (
     return d;
   };
 
-  const noPayout = !status.sourceAccountId
-    ? 'cosmos-owned portfolio: no EVM owner to pay'
+  const noPayout = !payee
+    ? 'cosmos-owned portfolio: no EVM owner to pay, and no recovery account'
     : !payoutChain
-      ? `unknown payout chain for ${status.sourceAccountId}`
+      ? `unknown payout chain for ${payee}`
       : undefined;
   if (noPayout) {
     for (const [chain, uusd] of cash) {
@@ -351,6 +377,13 @@ export const planWithdrawPhase = (
     }
   };
   if (total === 0n) return finish();
+  if (status.pendingOwnerTransfer) {
+    holdBack(
+      'deferred',
+      `an ownership transfer to ${status.pendingOwnerTransfer.evmAddress} is pending: no payout meanwhile`,
+    );
+    return finish();
+  }
 
   const conditions = chains[payout];
   if (!conditions) {

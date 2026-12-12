@@ -38,6 +38,7 @@ import {
   type PortfolioPhasePlan,
   type PortfolioStatusView,
   type PositionDecision,
+  payeeFlag,
   runningFlows,
   type WindDownThresholds,
 } from './exit-phase.ts';
@@ -206,7 +207,10 @@ export type SwapPlanArgs = {
   chains: Partial<Record<string, ChainConditions>>;
   /** Observed balances of positions and accounts, for chain totals. */
   balances: Partial<Record<string, Uusd>>;
-  /** The chain the owner is paid on; undefined for a cosmos-owned portfolio. */
+  /**
+   * The chain the portfolio is paid out on: that of its EVM owner, or of the
+   * recovery account for a cosmos-owned portfolio; undefined if neither.
+   */
   payoutChain?: string;
   thresholds?: WindDownThresholds;
 };
@@ -365,11 +369,8 @@ export const planSwapPhase = (
   const { ready, flag: flowFlag } = runningFlows(status);
   if (steps.length) {
     if (flowFlag) flags.push(flowFlag);
-    if (!status.sourceAccountId) {
-      flags.push('cosmos-owned portfolio (no EVM owner)');
-    } else if (!payoutChain) {
-      flags.push(`unknown payout chain for ${status.sourceAccountId}`);
-    }
+    const payee = payeeFlag(status, payoutChain);
+    if (payee) flags.push(payee);
     if (moveUusd >= thresholds.largeFlowUusd) {
       flags.push(`large swap: ${formatUsd(moveUusd)}`);
     }

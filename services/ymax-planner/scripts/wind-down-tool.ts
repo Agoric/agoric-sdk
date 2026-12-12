@@ -11,7 +11,8 @@
  * exitable position (Aave, Compound, Morpho) into the account on its own
  * chain, then `claim` claims the accounts' Merkl rewards, then `swap` swaps
  * the reward tokens to USDC through 1inch, then `withdraw` pays the USDC out
- * to EVM owners; one flow per portfolio.
+ * to EVM owners, or for cosmos-owned portfolios to the contract's recovery
+ * account, if it has one; one flow per portfolio.
  * - `next`: if no wind-down flow is running, plan the next portfolio from live
  *   data and write a submission file, with its digest and flags.
  * - `submit <file> --confirm <digest>`: plan the portfolio again, check that
@@ -203,7 +204,9 @@ Phases (--phase, for report and next; submit reads it from the file):
   withdraw
         pay the USDC in the EVM accounts out to the EVM owner, on the chain
         the portfolio was opened from, moving other chains' USDC there by
-        CCTPv2 in the same flow; Agoric and Noble USDC is only reported`;
+        CCTPv2 in the same flow; a cosmos-owned portfolio is paid to the
+        contract's recovery account instead, on its chain, if the contract
+        has one; Agoric and Noble USDC is only reported`;
 
 // ----- environment (ambient authority stays in this entrypoint) -----
 
@@ -335,6 +338,22 @@ const readPortfolioStatus = async (key: string) => {
       await delay(2_000 * attempt);
     }
   }
+};
+
+let recoveryAccountP: Promise<string | undefined> | undefined;
+/**
+ * The account the contract pays for a portfolio without an EVM owner
+ * (`windDownRecoveryAccount`, AGO-1851), if it has one. Read once per run.
+ */
+const getRecoveryAccountId = () => {
+  recoveryAccountP ??= (async () => {
+    await vstorageSlot();
+    const record = (await walletUtils.readPublished(contract as any)) as {
+      windDownRecoveryAccount?: string;
+    };
+    return record.windDownRecoveryAccount;
+  })();
+  return recoveryAccountP;
 };
 
 const listPortfolioKeys = async (): Promise<`portfolio${number}`[]> => {
@@ -541,10 +560,13 @@ const getPrincipalBalances = async (
   ) as Record<string, bigint | undefined>;
 };
 
-/** The chain an EVM owner is paid on: that of its `sourceAccountId`. */
-const payoutChainOf = (sourceAccountId: string | undefined) => {
-  if (!sourceAccountId) return undefined;
-  const caip = sourceAccountId.split(':').slice(0, 2).join(':');
+/**
+ * The chain a payee is paid on: that of its account, the EVM owner's
+ * `sourceAccountId` or the recovery account.
+ */
+const payoutChainOf = (payeeAccountId: string | undefined) => {
+  if (!payeeAccountId) return undefined;
+  const caip = payeeAccountId.split(':').slice(0, 2).join(':');
   const entry = Object.entries(chainIds).find(([_c, id]) => id === caip);
   return entry?.[0];
 };
@@ -1170,7 +1192,13 @@ const planPortfolio = async (
   { allowNonCash = false }: { allowNonCash?: boolean } = {},
 ) => {
   const status = await readPortfolioStatus(portfolioKey);
-  const payoutChain = payoutChainOf(status.sourceAccountId);
+  // Without an EVM owner, the contract pays the recovery account, if any.
+  const recoveryAccountId = status.sourceAccountId
+    ? undefined
+    : await getRecoveryAccountId();
+  const payoutChain = payoutChainOf(
+    status.sourceAccountId ?? recoveryAccountId,
+  );
   if (phase === 'withdraw') {
     const [onChain, shareHoldings, snapshot, rewardTokens] = await Promise.all([
       getPrincipalBalances(status),
@@ -1238,6 +1266,7 @@ const planPortfolio = async (
         cosmosCash,
         chains,
         payoutChain,
+        recoveryAccountId,
         cctpV2Min,
         thresholds,
         allowNonCash,
@@ -1446,7 +1475,7 @@ const checkLock = async (state: ToolState): Promise<number | undefined> => {
 
 const describePlan = (plan: PortfolioPhasePlan) => {
   const lines = [
-    `${plan.portfolioKey}: ${plan.type === 'withdraw' ? 'pay out' : plan.oneInchSwaps ? 'swap' : plan.type === 'claimRewards' ? 'claim' : 'move'} ${formatUsd(plan.moveUusd)} in ${plan.steps.length} step(s)${plan.ready ? '' : ' (busy)'}; paid on ${plan.payoutChain ?? 'no EVM chain'}`,
+    `${plan.portfolioKey}: ${plan.type === 'withdraw' ? 'pay out' : plan.oneInchSwaps ? 'swap' : plan.type === 'claimRewards' ? 'claim' : 'move'} ${formatUsd(plan.moveUusd)} in ${plan.steps.length} step(s)${plan.ready ? '' : ' (busy)'}; paid on ${plan.payoutChain ?? 'no EVM chain'}${plan.payee ? ` to ${plan.payee}` : ''}`,
   ];
   for (const d of plan.decisions) {
     if (d.action === 'empty') continue;

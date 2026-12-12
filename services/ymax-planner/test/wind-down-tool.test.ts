@@ -241,6 +241,25 @@ test('planExitPhase: busy and cosmos-owned portfolios are flagged', t => {
   t.false(plan.ready);
   t.true(plan.flags.includes('flows running: flow2'));
   t.true(plan.flags.includes('cosmos-owned portfolio (no EVM owner)'));
+
+  const recovered = planExitPhase({
+    portfolioKey: 'portfolio3',
+    status: {
+      ...status,
+      positionKeys: ['Aave_Arbitrum'],
+      sourceAccountId: undefined,
+    },
+    balances: { Aave_Arbitrum: usd(50), '@Arbitrum': 0n },
+    markets: { Aave_Arbitrum: { liquidityUusd: usd(1e7) } },
+    chains: { Arbitrum: okChain() },
+    usdcTokenIds: { Arbitrum: USDC_ARB },
+    payoutChain: 'Base',
+  });
+  t.true(
+    recovered.flags.includes(
+      'cosmos-owned portfolio: paid to the recovery account on Base',
+    ),
+  );
 });
 
 test('planExitPhase: chains under $1 in all are left alone, except the payout chain', t => {

@@ -298,6 +298,104 @@ test('cosmos cash and cosmos owners are only reported', t => {
   t.is(cosmosOwned.decisions[0].action, 'report-only');
 });
 
+const RECOVERY = 'eip155:8453:0x2222222222222222222222222222222222222222';
+
+test('a cosmos-owned portfolio pays the recovery account on its chain', t => {
+  const p = plan({
+    status: status({
+      sourceAccountId: undefined,
+      accountIdByChain: {
+        Arbitrum: 'eip155:42161:0xa',
+        Base: 'eip155:8453:0xb',
+      },
+    }),
+    payoutChain: 'Base',
+    recoveryAccountId: RECOVERY,
+    balances: { '@Arbitrum': usd(20), '@Base': usd(5) },
+  });
+  t.deepEqual(
+    p.steps.map(s => `${s.src}->${s.dest} ${s.amount}`),
+    [`@Arbitrum->@Base ${usd(20)}`, `@Base->-Base ${usd(25)}`],
+  );
+  t.is(p.payoutChain, 'Base');
+  t.is(p.payee, RECOVERY);
+  t.true(
+    p.flags.some(f => f.startsWith(`pays the recovery account ${RECOVERY}`)),
+  );
+  t.false(p.flags.some(f => f.includes('first transfer creates it')));
+});
+
+test('a recovery payout flags creating the recovery chain account', t => {
+  const p = plan({
+    status: status({
+      sourceAccountId: undefined,
+      accountIdByChain: { Arbitrum: 'eip155:42161:0xa' },
+    }),
+    payoutChain: 'Base',
+    recoveryAccountId: RECOVERY,
+    balances: { '@Arbitrum': usd(20) },
+  });
+  t.deepEqual(
+    p.steps.map(s => `${s.src}->${s.dest} ${s.amount}`),
+    [`@Arbitrum->@Base ${usd(20)}`, `@Base->-Base ${usd(20)}`],
+  );
+  t.true(
+    p.flags.some(f =>
+      f.includes('no Base account: the first transfer creates it'),
+    ),
+  );
+});
+
+test('an EVM owner is paid even with a recovery account', t => {
+  const p = plan({
+    recoveryAccountId: RECOVERY,
+    balances: { '@Arbitrum': usd(50) },
+  });
+  t.is(p.payee, `eip155:42161:${OWNER}`);
+  t.deepEqual(
+    p.steps.map(s => `${s.src}->${s.dest}`),
+    ['@Arbitrum->-Arbitrum'],
+  );
+  t.false(p.flags.some(f => f.includes('recovery account')));
+});
+
+test('a pending ownership transfer holds back the payout', t => {
+  const p = plan({
+    status: status({
+      sourceAccountId: undefined,
+      pendingOwnerTransfer: { evmAddress: OWNER },
+    }),
+    payoutChain: 'Base',
+    recoveryAccountId: RECOVERY,
+    balances: { '@Base': usd(50) },
+  });
+  t.deepEqual(p.steps, []);
+  t.is(p.decisions[0].action, 'deferred');
+  t.regex(p.decisions[0].reason ?? '', /ownership transfer/);
+});
+
+test('compareWithConfirmed refuses a changed payee', t => {
+  const balances = { '@Base': usd(50) };
+  const args = {
+    status: status({ sourceAccountId: undefined }),
+    payoutChain: 'Base',
+    balances,
+  };
+  const confirmed = plan({ ...args, recoveryAccountId: RECOVERY });
+  t.deepEqual(compareWithConfirmed(confirmed, confirmed), []);
+  t.regex(
+    compareWithConfirmed(
+      confirmed,
+      plan({
+        ...args,
+        recoveryAccountId:
+          'eip155:8453:0x3333333333333333333333333333333333333333',
+      }),
+    ).join(),
+    /payee changed/,
+  );
+});
+
 test('a running flow makes the portfolio busy', t => {
   const p = plan({
     status: status({ flowsRunning: { flow3: {} } }),
