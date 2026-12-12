@@ -47,6 +47,8 @@ export type Submission = {
   maxPriceGapBps?: number;
   /** For payouts: pay out even though non-cash holdings remain. */
   allowNonCash?: true;
+  /** Running flows, named as stuck, that the flow may start beside. */
+  allowRunning?: string[];
 };
 
 const COSMOS_CHAINS = new Set(['agoric', 'noble']);

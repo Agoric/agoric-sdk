@@ -161,9 +161,12 @@ export const payeeFlag = (
 };
 
 /**
- * `startWindDown` refuses only while the portfolio's latest flow is running.
- * An older flow left running (stuck) does not block it, so it is flagged
- * instead. Without `flowCount`, any running flow blocks.
+ * The tool waits while the portfolio's latest flow is running, so as not to
+ * compete with it for funds, as `startWindDown` itself did before it let
+ * wind-down flows start beside running flows. An older flow left running
+ * (stuck) does not hold it back, so it is flagged instead. Without
+ * `flowCount`, any running flow holds it back. `allowRunningFlows` lets the
+ * operator go ahead beside flows known to be stuck.
  */
 export const runningFlows = (
   status: Pick<PortfolioStatusView, 'flowsRunning' | 'flowCount'>,
@@ -176,9 +179,42 @@ export const runningFlows = (
   return {
     ready,
     flag: ready
-      ? `older flows still running: ${running.join(', ')}; the contract waits only for the latest flow`
+      ? `older flows still running: ${running.join(', ')}; only the latest flow holds a plan back`
       : `flows running: ${running.join(', ')}`,
   };
+};
+
+/**
+ * Let a plan that a running flow holds back go ahead beside flows the
+ * operator named as stuck. The contract lets wind-down flows start beside
+ * running flows; the tool refuses unless told, since two flows could compete
+ * for the same funds. A running flow not named still holds the plan back.
+ */
+export const allowRunningFlows = <P extends PortfolioPhasePlan>(
+  plan: P,
+  status: Pick<PortfolioStatusView, 'flowsRunning'>,
+  allowed: readonly string[],
+): P => {
+  const running = Object.keys(status.flowsRunning ?? {});
+  if (plan.ready || !running.length || !allowed.length) return plan;
+  const others = running.filter(f => !allowed.includes(f));
+  if (others.length) {
+    return harden({
+      ...plan,
+      flags: [
+        ...plan.flags,
+        `not allowed by --allow-running: ${others.join(', ')}`,
+      ],
+    });
+  }
+  return harden({
+    ...plan,
+    ready: true,
+    flags: [
+      `running beside stuck flows (--allow-running): ${running.join(', ')}`,
+      ...plan.flags.filter(f => !f.startsWith('flows running')),
+    ],
+  });
 };
 
 export type PositionAction =

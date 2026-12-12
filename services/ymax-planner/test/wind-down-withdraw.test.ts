@@ -2,6 +2,7 @@
 import test from 'ava';
 
 import {
+  allowRunningFlows,
   BLD_PER_STEP_UBLD,
   DUST_OVERRIDE_THRESHOLDS,
   type ChainConditions,
@@ -556,6 +557,50 @@ test('only the latest flow running makes the portfolio busy', t => {
     olderStuck.flags.some(f =>
       f.startsWith('older flows still running: flow5'),
     ),
+  );
+});
+
+test('--allow-running lets a plan start beside the named flows only', t => {
+  const balances = { '@Arbitrum': usd(50) };
+  const stuck = status({ flowsRunning: { flow6: {} }, flowCount: 6 });
+  const busy = plan({ status: stuck, balances });
+  t.false(busy.ready);
+
+  const allowed = allowRunningFlows(busy, stuck, ['flow6']);
+  t.true(allowed.ready);
+  t.deepEqual(allowed.steps, busy.steps);
+  t.regex(allowed.flags[0], /running beside stuck flows .*flow6/);
+  t.false(allowed.flags.some(f => f.startsWith('flows running')));
+
+  // Another flow running still holds the plan back.
+  const another = status({
+    flowsRunning: { flow6: {}, flow7: {} },
+    flowCount: 7,
+  });
+  const stillBusy = allowRunningFlows(
+    plan({ status: another, balances }),
+    another,
+    ['flow6'],
+  );
+  t.false(stillBusy.ready);
+  t.true(
+    stillBusy.flags.some(f =>
+      f.includes('not allowed by --allow-running: flow7'),
+    ),
+  );
+
+  // Without a running flow, or with nothing named, the plan is unchanged.
+  const idle = plan({ balances });
+  t.is(allowRunningFlows(idle, status(), ['flow6']), idle);
+  t.is(allowRunningFlows(busy, stuck, []), busy);
+
+  // At submit, a fresh plan allowed the same way compares as ready.
+  t.deepEqual(
+    compareWithConfirmed(
+      allowed,
+      allowRunningFlows(plan({ status: stuck, balances }), stuck, ['flow6']),
+    ),
+    [],
   );
 });
 

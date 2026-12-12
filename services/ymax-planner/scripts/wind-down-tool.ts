@@ -87,6 +87,7 @@ import {
   medianBigint,
 } from '../src/wind-down-tool/gas-gate.ts';
 import {
+  allowRunningFlows,
   classifyPosition,
   DEFAULT_THRESHOLDS,
   DUST_OVERRIDE_THRESHOLDS,
@@ -180,7 +181,8 @@ const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
 
   report [--phase <p>] [--json]        plan every portfolio (read-only)
   next [--phase <p>] [--portfolio <id> [--dust-override [--max-step-gas <usd>]]
-       [--slippage-override <bps>] [--allow-non-cash]]
+       [--slippage-override <bps>] [--allow-non-cash]
+       [--allow-running <flowN,...>]]
                                        write the next submission file
                                        (the smallest ready one, or <id>);
                                        --dust-override, for testing, acts
@@ -194,7 +196,10 @@ const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
                                        (default 200, at most 9000);
                                        --allow-non-cash pays out a
                                        portfolio that still holds
-                                       positions or reward tokens
+                                       positions or reward tokens;
+                                       --allow-running starts beside
+                                       these running flows, known to be
+                                       stuck (any other still blocks)
   submit <file> --confirm <digest> [--dry-run]
   status                               show the flow in flight
   ack-failure                          clear a failed or unknown submission
@@ -1692,6 +1697,7 @@ const pickTarget = async (
   maxStepGasUusd?: bigint,
   maxPriceGapBps?: number,
   allowNonCash = false,
+  allowRunning: string[] = [],
 ) => {
   if (isExcluded(phase, target)) {
     console.log(`${target} is excluded by ${excludeVar}.`);
@@ -1704,7 +1710,7 @@ const pickTarget = async (
   console.log(describeChains(chains));
   let plan: PortfolioPhasePlan;
   try {
-    ({ plan } = await planPortfolio(
+    const planned = await planPortfolio(
       phase,
       target,
       markets,
@@ -1712,7 +1718,8 @@ const pickTarget = async (
       dustOverride ? DUST_OVERRIDE_THRESHOLDS : DEFAULT_THRESHOLDS,
       maxPriceGapBps,
       { allowNonCash },
-    ));
+    );
+    plan = allowRunningFlows(planned.plan, planned.status, allowRunning);
   } catch (err) {
     console.log(`Could not plan ${target}: ${redact(err.message)}`);
     return EXIT.refused;
@@ -1810,7 +1817,21 @@ const cmdNext = async (
   maxStepGas: string | undefined,
   slippageOverride: string | undefined,
   allowNonCash: boolean,
+  allowRunningArg: string | undefined,
 ) => {
+  const allowRunning = allowRunningArg?.split(',').map(f => f.trim()) ?? [];
+  if (allowRunningArg !== undefined) {
+    if (!only) {
+      console.log(
+        '--allow-running needs --portfolio: one portfolio at a time.',
+      );
+      return EXIT.error;
+    }
+    if (!allowRunning.every(f => /^flow\d+$/.test(f))) {
+      console.log('--allow-running takes flow ids, such as flow7,flow9.');
+      return EXIT.error;
+    }
+  }
   if (allowNonCash && (phase !== 'withdraw' || !only)) {
     console.log(
       '--allow-non-cash applies to the withdraw phase, with --portfolio.',
@@ -1868,6 +1889,7 @@ const cmdNext = async (
         maxStepGasUusd,
         maxPriceGapBps,
         allowNonCash,
+        allowRunning,
       )
     : await pickSmallest(phase);
   if (typeof picked === 'number') return picked;
@@ -1892,6 +1914,7 @@ const cmdNext = async (
     ...(maxStepGasUusd !== undefined && { maxStepGasUusd }),
     ...(maxPriceGapBps !== undefined && { maxPriceGapBps }),
     ...(allowNonCash && { allowNonCash: true as const }),
+    ...(allowRunning.length && { allowRunning }),
   };
   const digest = digestOf(submission);
   const dir = join(stateDir, 'submissions');
@@ -1953,7 +1976,7 @@ const cmdSubmit = async (
     getMarkets(),
     getChainConditions(),
   ]);
-  const { plan: fresh } = await planPortfolio(
+  const planned = await planPortfolio(
     submission.phase,
     confirmed.portfolioKey,
     markets,
@@ -1961,6 +1984,12 @@ const cmdSubmit = async (
     submission.dustOverride ? DUST_OVERRIDE_THRESHOLDS : DEFAULT_THRESHOLDS,
     submission.maxPriceGapBps,
     { allowNonCash: submission.allowNonCash === true },
+  );
+  // Only the flows named at review: one started since still holds it back.
+  const fresh = allowRunningFlows(
+    planned.plan,
+    planned.status,
+    submission.allowRunning ?? [],
   );
   const problems = [
     ...compareWithConfirmed(confirmed, fresh),
@@ -2170,6 +2199,7 @@ const { positionals, values } = parseArgs({
     'max-step-gas': { type: 'string' },
     'slippage-override': { type: 'string' },
     'allow-non-cash': { type: 'boolean' },
+    'allow-running': { type: 'string' },
     phase: { type: 'string', default: 'exit' },
   },
 });
@@ -2193,6 +2223,7 @@ const run = async (): Promise<number> => {
         values['max-step-gas'],
         values['slippage-override'],
         !!values['allow-non-cash'],
+        values['allow-running'],
       );
     case 'submit':
       if (rest.length !== 1) break;
