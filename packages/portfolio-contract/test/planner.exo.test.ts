@@ -1486,16 +1486,7 @@ test('wind-down starts without a delegation and reserves the flow/version', asyn
     features: { experimentalSwap: true, useProgressTracker: true },
   });
   t.notThrows(() => portfolio.reader.checkVersion(0, 1));
-  await t.throwsAsync(
-    planner.startWindDown(
-      1,
-      { policyVersion: 0, rebalanceCount: 1 },
-      'withdraw',
-      exitPlan,
-    ),
-    { message: /already has a running flow/ },
-  );
-  portfolio.reporter.finishFlow(1);
+  // A running flow, possibly stuck, doesn't block another wind-down flow.
   t.is(
     await planner.startWindDown(
       1,
@@ -1505,6 +1496,10 @@ test('wind-down starts without a delegation and reserves the flow/version', asyn
     ),
     'flow2',
   );
+  t.deepEqual(Object.keys((await getStatus()).flowsRunning ?? {}).sort(), [
+    'flow1',
+    'flow2',
+  ]);
 });
 
 test('wind-down is opt-in and rejects stale or seat-directed plans before reserving', async t => {

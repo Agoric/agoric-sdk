@@ -14,7 +14,8 @@ machines:
         description: >-
           User specifies their portfolio offer in a transaction (usually in the Ymax web UI).
           After a wind-down upgrade opts in, a holder of the planner capability may
-          initiate a rebalance, reward claim, or EVM owner withdrawal without an owner offer or delegation.
+          initiate a rebalance, reward claim, or withdrawal without an owner offer or delegation.
+          A withdrawal pays the EVM owner, or for a portfolio without one, the configured wind-down recovery account.
         meta:
           row: Cosmos Realm
         on:
@@ -32,7 +33,10 @@ machines:
             description: Agoric contract machinery forwards it from smart-wallet bridge to the Portfolio Contract
             target: flow_inited
           transaction.wind_down:
-            description: Planner-initiated wind-down (startWindDown) records the flow and its steps together; no separate planning round
+            description: >-
+              Planner-initiated wind-down (startWindDown) records the flow and its steps together; no separate planning round.
+              Unlike other flows, it may start while the portfolio has a running flow, so a stuck flow doesn't block the exit;
+              the wind-down tool must check for active flows before starting one.
             target: planned
       flow_inited:
         description: Flow basic details recorded in flowsRunning (type and optional amount). Virtual FlowStatus=init, not yet FlowStatus=run
