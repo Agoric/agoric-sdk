@@ -49,14 +49,19 @@ export type Submission = {
   allowNonCash?: true;
 };
 
+const COSMOS_CHAINS = new Set(['agoric', 'noble']);
+
 /**
  * The chains whose gas a step spends: those of its account places (`@X`) and
  * owner places (`-X`). An instrument is exited through the account on its
- * chain, so the account names that chain too.
+ * chain, so the account names that chain too. Cosmos accounts (`@noble`,
+ * `@agoric`) spend no EVM gas.
  */
 export const stepChains = ({ src, dest }: PlainStep) =>
   [src, dest].flatMap(p =>
-    p.startsWith('@') || p.startsWith('-') ? [p.slice(1)] : [],
+    (p.startsWith('@') || p.startsWith('-')) && !COSMOS_CHAINS.has(p.slice(1))
+      ? [p.slice(1)]
+      : [],
   );
 
 const BIGINT_TAG = '$bigint';

@@ -32,6 +32,7 @@
  * COINGECKO_API_KEY (swap phase, optional: reference prices; without a
  * working key, CoinGecko's keyless API is used),
  * AGORIC_NET (default main), YDS_URL (default per instance), STATE_DIR,
+ * NOBLE_REST (withdraw phase: comma-separated Noble REST endpoints),
  * EXCLUDE_PORTFOLIOS_YMAX0 / EXCLUDE_PORTFOLIOS_YMAX1 (comma-separated ids to
  * leave alone, except in the reward phases).
  * The withdraw phase also reads ONE_INCH_KEY and CoinGecko, to tell which
@@ -204,9 +205,10 @@ Phases (--phase, for report and next; submit reads it from the file):
   withdraw
         pay the USDC in the EVM accounts out to the EVM owner, on the chain
         the portfolio was opened from, moving other chains' USDC there by
-        CCTPv2 in the same flow; a cosmos-owned portfolio is paid to the
-        contract's recovery account instead, on its chain, if the contract
-        has one; Agoric and Noble USDC is only reported`;
+        CCTPv2 in the same flow, and Noble's USDC by CCTP (at least 1 USDC);
+        a cosmos-owned portfolio is paid to the contract's recovery account
+        instead, on its chain, if the contract has one; Agoric USDC is only
+        reported`;
 
 // ----- environment (ambient authority stays in this entrypoint) -----
 
@@ -1139,6 +1141,54 @@ const cctpV2Min = (src: string, dest: string) => {
   return link ? (link.min ?? 0n) : undefined;
 };
 
+/** The CCTP minimum from Noble to an EVM chain, if they are linked. */
+const cctpFromNobleMin = (dest: string) => {
+  const link = PROD_NETWORK.links.find(
+    l =>
+      l.transfer === 'cctpFromNoble' &&
+      l.src === '@noble' &&
+      l.dest === `@${dest}`,
+  );
+  return link ? (link.min ?? 0n) : undefined;
+};
+
+/** Public Noble REST (LCD) endpoints, tried in order. */
+const NOBLE_REST_ENDPOINTS = (
+  env.NOBLE_REST ||
+  'https://rest.cosmos.directory/noble,https://noble-api.polkachu.com'
+)
+  .split(',')
+  .map(u => u.trim().replace(/\/$/, ''))
+  .filter(Boolean);
+
+/**
+ * The USDC in the portfolio's Noble account, read on chain: 0n without an
+ * account, undefined if it couldn't be read.
+ */
+const getNobleUsdc = async (status: {
+  accountIdByChain: Record<string, string>;
+}): Promise<bigint | undefined> => {
+  const accountId = status.accountIdByChain.noble;
+  if (!accountId) return 0n;
+  const address = accountId.split(':')[2];
+  for (const base of NOBLE_REST_ENDPOINTS) {
+    try {
+      const res = await fetch(
+        `${base}/cosmos/bank/v1beta1/balances/${address}/by_denom?denom=uusdc`,
+        { signal: AbortSignal.timeout(15_000) },
+      );
+      if (!res.ok) continue;
+      const { balance } = (await res.json()) as {
+        balance?: { amount?: string };
+      };
+      return BigInt(balance?.amount ?? '0');
+    } catch {
+      // try the next endpoint
+    }
+  }
+  return undefined;
+};
+
 /** USDC as uusd; undefined when YDS couldn't value it (null). */
 const toUusd = (usdc: number | null | undefined) =>
   typeof usdc === 'number' && Number.isFinite(usdc)
@@ -1200,12 +1250,14 @@ const planPortfolio = async (
     status.sourceAccountId ?? recoveryAccountId,
   );
   if (phase === 'withdraw') {
-    const [onChain, shareHoldings, snapshot, rewardTokens] = await Promise.all([
-      getPrincipalBalances(status),
-      getShareHoldings(status),
-      getYdsSnapshot(portfolioKey),
-      getRewardTokenBalances(status),
-    ]);
+    const [onChain, shareHoldings, snapshot, rewardTokens, nobleUsdc] =
+      await Promise.all([
+        getPrincipalBalances(status),
+        getShareHoldings(status),
+        getYdsSnapshot(portfolioKey),
+        getRewardTokenBalances(status),
+        getNobleUsdc(status),
+      ]);
     const balances: Record<string, bigint | undefined> = { ...onChain };
     for (const [place, { valueUusd }] of Object.entries(shareHoldings)) {
       balances[place] = valueUusd;
@@ -1250,12 +1302,12 @@ const planPortfolio = async (
         payoutChain,
       }).map(t => swapKey(t.chain, t.tokenId)),
     );
-    const cosmosCash = Object.fromEntries(
-      (['agoric', 'noble'] as const).flatMap(chain => {
-        const uusd = snapshot.accounts[chain];
-        return uusd ? [[`@${chain}`, uusd] as const] : [];
-      }),
-    );
+    // Noble's USDC is paid out, so it is read on chain; Agoric's is only
+    // reported, as YDS last saw it.
+    const cosmosCash: Record<string, bigint | undefined> = {
+      ...(snapshot.accounts.agoric && { '@agoric': snapshot.accounts.agoric }),
+      ...(status.accountIdByChain.noble && { '@noble': nobleUsdc }),
+    };
     return {
       status,
       plan: planWithdrawPhase({
@@ -1268,6 +1320,7 @@ const planPortfolio = async (
         payoutChain,
         recoveryAccountId,
         cctpV2Min,
+        cctpFromNobleMin,
         thresholds,
         allowNonCash,
         exitDust,

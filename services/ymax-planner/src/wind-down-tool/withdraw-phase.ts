@@ -19,11 +19,13 @@
  * token, stuck or not) is held back unless `allowNonCash` is set, so that
  * each owner gets one payout. Positions the exit phase leaves as dust, and
  * reward tokens the swap phase leaves as dust, don't count: they would never
- * be turned into cash. USDC in the Agoric and Noble accounts is only
- * reported. Without a recovery account, cosmos-owned portfolios are not paid.
-The contract creates the portfolio's account on the recovery chain if it has
-none, as the first transfer there runs. It refuses a payout while an
-ownership transfer is pending.
+ * be turned into cash. USDC in the Noble account moves to the payout chain by
+ * CCTP (v1, from Noble) with the other transfers, when it is at least the
+ * route's minimum (1 USDC). USDC in the Agoric account is only reported.
+ * Without a recovery account, cosmos-owned portfolios are not paid. The
+ * contract creates the portfolio's account on the recovery chain if it has
+ * none, as the first transfer there runs. It refuses a payout while an
+ * ownership transfer is pending.
  *
  * A chain's USDC is moved only when it is not dust: at least `gasMultiple`
  * times the gas of the transfer, at least the CCTPv2 minimum, and, with
@@ -64,8 +66,11 @@ export type WithdrawPlanArgs = {
   balances: Record<string, Uusd | undefined>;
   /** Reward tokens the EVM accounts hold (other than USDC). */
   rewardTokens: RewardTokenBalance[];
-  /** USDC in the Agoric and Noble accounts, by place: reported only. */
-  cosmosCash: Record<string, Uusd>;
+  /**
+   * USDC in the Agoric and Noble accounts, by place; undefined if it couldn't
+   * be read. Noble's moves to the payout chain; Agoric's is only reported.
+   */
+  cosmosCash: Record<string, Uusd | undefined>;
   chains: Record<string, ChainConditions>;
   /** The chain of the payee: the EVM owner, or else the recovery account. */
   payoutChain?: string;
@@ -79,6 +84,11 @@ export type WithdrawPlanArgs = {
    * is no such route.
    */
   cctpV2Min: (src: string, dest: string) => Uusd | undefined;
+  /**
+   * The CCTP minimum from Noble to an EVM chain, or undefined if there is no
+   * such route.
+   */
+  cctpFromNobleMin?: (dest: string) => Uusd | undefined;
   thresholds?: WindDownThresholds;
   /** Pay out even though non-cash holdings remain. */
   allowNonCash?: boolean;
@@ -152,6 +162,7 @@ export const planWithdrawPhase = (
     payoutChain,
     recoveryAccountId,
     cctpV2Min,
+    cctpFromNobleMin = () => undefined,
     allowNonCash = false,
   } = args;
   const payee = status.sourceAccountId ?? recoveryAccountId;
@@ -222,14 +233,21 @@ export const planWithdrawPhase = (
 
   const nonCash = nonCashHoldings(args);
   decisions.push(...nonCash);
+  const noPayout = !payee
+    ? 'cosmos-owned portfolio: no EVM owner to pay, and no recovery account'
+    : !payoutChain
+      ? `unknown payout chain for ${payee}`
+      : undefined;
   for (const [place, uusd] of Object.entries(cosmosCash)) {
-    if (uusd < ACCOUNT_DUST_EPSILON) continue;
+    // Noble's cash is paid out with the rest, unless nothing is.
+    if (place === '@noble' && !noPayout) continue;
+    if (uusd === undefined || uusd < ACCOUNT_DUST_EPSILON) continue;
     decisions.push({
       place,
       chain: place.slice(1),
       balanceUusd: uusd,
       action: 'report-only',
-      reason: 'Agoric and Noble cash is not paid out',
+      reason: place === '@noble' ? noPayout : 'Agoric cash is not paid out',
     });
   }
 
@@ -272,11 +290,6 @@ export const planWithdrawPhase = (
     return d;
   };
 
-  const noPayout = !payee
-    ? 'cosmos-owned portfolio: no EVM owner to pay, and no recovery account'
-    : !payoutChain
-      ? `unknown payout chain for ${payee}`
-      : undefined;
   if (noPayout) {
     for (const [chain, uusd] of cash) {
       if (!uusd) continue;
@@ -359,6 +372,43 @@ export const planWithdrawPhase = (
     transfers.push({ chain, uusd, decision });
   }
 
+  // Noble's USDC goes by CCTP from Noble, which spends no EVM gas.
+  if (Object.hasOwn(cosmosCash, '@noble')) {
+    const uusd = cosmosCash['@noble'];
+    const routeMin = cctpFromNobleMin(payout);
+    if (uusd === undefined) {
+      cashDecision('noble', uusd, 'deferred', 'balance not read');
+      waiting.push('@noble balance not read');
+    } else if (uusd < ACCOUNT_DUST_EPSILON) {
+      if (uusd > 0n) cashDecision('noble', uusd, 'dust', 'below dust epsilon');
+    } else if (routeMin === undefined) {
+      cashDecision('noble', uusd, 'report-only', `no CCTP route to ${payout}`);
+    } else {
+      const minUusd = bigintMax(
+        thresholds.minUusd,
+        ACCOUNT_DUST_EPSILON,
+        routeMin,
+      );
+      if (uusd < minUusd) {
+        cashDecision(
+          'noble',
+          uusd,
+          'dust',
+          `below ${formatUsd(minUusd)} (CCTP minimum)`,
+        );
+      } else {
+        const decision = cashDecision(
+          'noble',
+          uusd,
+          'transfer',
+          `CCTP to ${payout}`,
+        );
+        decision.takeUusd = uusd;
+        transfers.push({ chain: 'noble', uusd, decision });
+      }
+    }
+  }
+
   const total = transfers.reduce((acc, t) => acc + t.uusd, payoutCash);
   if (!payoutDecision && total > 0n) {
     payoutDecision = cashDecision(payout, 0n, 'payout');
@@ -424,7 +474,8 @@ export const planWithdrawPhase = (
       dest: `@${payout}`,
       amount: t.uusd,
       fee: BLD_PER_STEP_UBLD,
-      detail: { cctpVersion: 2n },
+      // CCTP from Noble is v1, the default.
+      ...(t.chain !== 'noble' && { detail: { cctpVersion: 2n } }),
     });
   }
   steps.push({
@@ -446,12 +497,14 @@ export const planWithdrawPhase = (
   }
   if (transfers.length) {
     flags.push(
-      `pays out after CCTPv2 transfers from ${transfers.map(t => t.chain).join(', ')} land (finality: ~15-20 min)`,
+      `pays out after CCTP transfers from ${transfers.map(t => t.chain).join(', ')} land (finality: ~15-20 min from EVM chains, ~1 min from Noble)`,
     );
   }
   for (const t of transfers) {
     if (t.uusd > thresholds.maxStepUusd) {
-      flags.push(`large CCTPv2 transfer from ${t.chain}: ${formatUsd(t.uusd)}`);
+      flags.push(
+        `large ${t.chain === 'noble' ? 'CCTP' : 'CCTPv2'} transfer from ${t.chain}: ${formatUsd(t.uusd)}`,
+      );
     }
   }
   return finish();

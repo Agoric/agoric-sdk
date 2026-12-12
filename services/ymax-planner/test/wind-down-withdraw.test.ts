@@ -117,7 +117,7 @@ test('moves other chains by CCTPv2, then pays out the total', t => {
   t.is(action('@Ethereum'), 'dust');
   t.is(action('@Optimism'), 'dust');
   t.is(action('@Avalanche'), 'report-only');
-  t.true(p.flags.some(f => f.includes('CCTPv2 transfers from Base')));
+  t.true(p.flags.some(f => f.includes('CCTP transfers from Base')));
   t.deepEqual(stepChains(p.steps[0]), ['Base', 'Arbitrum']);
   t.deepEqual(stepChains(p.steps[1]), ['Arbitrum', 'Arbitrum']);
 });
@@ -281,13 +281,13 @@ test('a transfer alone makes a payout', t => {
   t.is(p.decisions.find(d => d.place === '@Arbitrum')?.takeUusd, usd(20));
 });
 
-test('cosmos cash and cosmos owners are only reported', t => {
+test('agoric cash and unpayable cosmos owners are only reported', t => {
   const withCosmosCash = plan({
     balances: { '@Arbitrum': usd(50) },
-    cosmosCash: { '@noble': usd(3) },
+    cosmosCash: { '@agoric': usd(3) },
   });
   t.is(withCosmosCash.steps.length, 1);
-  t.true(withCosmosCash.flags.some(f => f.startsWith('@noble cash')));
+  t.true(withCosmosCash.flags.some(f => f.startsWith('@agoric cash')));
 
   const cosmosOwned = plan({
     status: status({ sourceAccountId: undefined }),
@@ -394,6 +394,75 @@ test('compareWithConfirmed refuses a changed payee', t => {
     ).join(),
     /payee changed/,
   );
+});
+
+test('Noble USDC of at least 1 USDC moves by CCTP with the transfers', t => {
+  const cctpFromNobleMin = (dest: string) =>
+    dest === 'Arbitrum' || dest === 'Base' ? usd(1) : undefined;
+  const p = plan({
+    balances: { '@Arbitrum': usd(50), '@Base': usd(20) },
+    cosmosCash: { '@noble': usd(2.4), '@agoric': usd(3) },
+    cctpFromNobleMin,
+  });
+  t.deepEqual(
+    p.steps.map(
+      s => `${s.src}->${s.dest} ${s.amount} ${s.detail?.cctpVersion ?? 'v1'}`,
+    ),
+    [
+      `@Base->@Arbitrum ${usd(20)} 2`,
+      `@noble->@Arbitrum ${usd(2.4)} v1`,
+      `@Arbitrum->-Arbitrum ${usd(72.4)} v1`,
+    ],
+  );
+  t.is(p.steps[1].fee, BLD_PER_STEP_UBLD);
+  t.deepEqual(p.order, [[2, [0, 1]]]);
+  t.deepEqual(stepChains(p.steps[1]), ['Arbitrum']);
+  t.true(p.flags.some(f => f.startsWith('@agoric cash not paid out')));
+  t.false(p.flags.some(f => f.startsWith('@noble cash')));
+
+  // Under the 1 USDC minimum, Noble's cash stays.
+  const small = plan({
+    balances: { '@Arbitrum': usd(50) },
+    cosmosCash: { '@noble': usd(0.9) },
+    cctpFromNobleMin,
+  });
+  t.deepEqual(
+    small.steps.map(s => s.src),
+    ['@Arbitrum'],
+  );
+  t.is(small.decisions.find(d => d.place === '@noble')?.action, 'dust');
+
+  // Noble alone makes a payout, here to the recovery account.
+  const nobleOnly = plan({
+    status: status({ sourceAccountId: undefined }),
+    payoutChain: 'Base',
+    recoveryAccountId: RECOVERY,
+    cosmosCash: { '@noble': usd(2.4) },
+    cctpFromNobleMin,
+  });
+  t.deepEqual(
+    nobleOnly.steps.map(s => `${s.src}->${s.dest} ${s.amount}`),
+    [`@noble->@Base ${usd(2.4)}`, `@Base->-Base ${usd(2.4)}`],
+  );
+
+  // An unread Noble balance holds the payout back.
+  const unread = plan({
+    balances: { '@Arbitrum': usd(50) },
+    cosmosCash: { '@noble': undefined },
+    cctpFromNobleMin,
+  });
+  t.deepEqual(unread.steps, []);
+  t.is(unread.decisions.find(d => d.place === '@noble')?.action, 'deferred');
+
+  // Without an EVM owner or a recovery account, it is only reported.
+  const unpaid = plan({
+    status: status({ sourceAccountId: undefined }),
+    payoutChain: undefined,
+    cosmosCash: { '@noble': usd(2.4) },
+    cctpFromNobleMin,
+  });
+  t.deepEqual(unpaid.steps, []);
+  t.is(unpaid.decisions[0].action, 'report-only');
 });
 
 test('a running flow makes the portfolio busy', t => {
