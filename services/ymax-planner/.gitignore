@@ -17,3 +17,6 @@ yarn-error.log*
 *.swp
 *.swo
 *~
+
+# wind-down tool state (AGO-1813)
+wind-down-state/
