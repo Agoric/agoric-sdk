@@ -2,9 +2,10 @@
 
 BLD stakers are asked to authorize transferring the **entire execution-time USDC balance** of Fast USDC's settlement account to `agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h`. Verified replacement payments account for **97.58%** of the 8 December 2026 balance; approval asks stakers to trust OpCo's disposition of the remaining **2.42%**.
 
-**Draft blocker:** a3p verifies the bank transfer, but the CoreEval subsequently rejects in localchain's post-send notification with `set lastSequence: not extensible`. The predecessor's legacy account state lacks that field. The transfer has already occurred when this rejection is reported. Resolve that compatibility problem before proposing execution; a bank-only test pass is insufficient.
+The CoreEval upgrades localchain before transferring. Older settlement accounts lack the `lastSequence` field used by MsgSend notifications; the compatibility fix retains their counters in a durable weak map. Without that fix, the transfer can occur and the CoreEval subsequently reject. Completion and bank balances must both be checked before any retry.
 
-- Tracking: [AGO-1840](https://linear.app/agoric/issue/AGO-1840/fast-usdc-account-for-dollar12k-stuck).
+- CoreEval: [AGO-1844](https://linear.app/agoric/issue/AGO-1844/fast-usdc-build-core-eval-to-claim-settlement-balance).
+- Accounting: [AGO-1840](https://linear.app/agoric/issue/AGO-1840/fast-usdc-account-for-dollar12k-stuck).
 - Implementation: [settlement CoreEval](../src/settle-opco.core.js).
 - Evidence: [24 matched replacement payments](settle-opco-payments.json).
 
@@ -26,7 +27,7 @@ The **306.047185-USDC remainder is not a verified reimbursement claim**. Eight e
 
 ## Upgrade before using the creator's transfer method
 
-The a3p predecessor's deployed creator lacks `sendFromSettlementAccount()`, even though the method exists in SDK source. The builder therefore includes the Fast USDC contract bundle, following the existing Fast USDC upgrade builders. The CoreEval first calls `adminFacet.upgradeContract()` with that bundle and the kit's retained private arguments. An upgrade failure stops execution before the balance query or transfer. No contract source change is introduced here.
+After awaiting the bundled localchain vat upgrade, the CoreEval upgrades Fast USDC. The a3p predecessor's deployed creator lacks `sendFromSettlementAccount()`, even though the method exists in SDK source. The builder therefore includes the Fast USDC contract bundle, following the existing Fast USDC upgrade builders. The CoreEval then calls `adminFacet.upgradeContract()` with that bundle and the kit's retained private arguments. An upgrade failure stops execution before the balance query or transfer. No contract source change is introduced here.
 
 After upgrading, it discovers settlement through the public facet's `getStaticInfo()` and obtains the USDC denom and brand from Zoe's terms for that same instance. It queries the local Cosmos bank balance, then invokes the creator-only `sendFromSettlementAccount()` with that full amount and the fixed OpCo recipient.
 
@@ -44,6 +45,8 @@ sequenceDiagram
     OpCo->>Gov: Submit CoreEval and accounting
     Staker->>Gov: Review evidence and vote
     Gov->>Eval: Execute after proposal passes
+    Eval->>LC: Upgrade localchain (preserve legacy account sequences)
+    LC-->>Eval: Upgrade completed
     Eval->>Admin: upgradeContract(reviewed bundle ID, retained privateArgs)
     Admin-->>Eval: New contract incarnation
     Eval->>FU: getStaticInfo()
@@ -58,11 +61,11 @@ sequenceDiagram
     FU-->>Eval: Before and after account balances
 ```
 
-The behavior manifest requests only `fastUsdcKit`, `zoe` and `localchain`; the standard CoreEval loader also requests its bundle-installation powers. The artifact fixes the contract bundle and destination; it accepts no recipient or principal override. A zero balance skips the transfer after upgrading. Upgrade, query or send failures reject evaluation; transfer completion is logged only after the send resolves.
+The behavior manifest requests `fastUsdcKit`, `zoe`, `localchain`, `vatAdminSvc` and `vatStore`. The latter two authorize upgrading the localchain vat; the standard CoreEval loader also requests its bundle-installation powers. The artifact fixes both upgrade bundles and the destination; it accepts no recipient or principal override. A zero balance skips the transfer after upgrading. Upgrade, query or send failures reject evaluation; transfer completion is logged only after the send resolves.
 
-The upgrade and transfer are not transactional together: a later query/send failure leaves the upgraded contract installed. Review the full contract bundle against the deployed version, including retained state and in-flight flows, before submission. The package test upgrades a current fixture, while a3p exercises the older predecessor deployment; neither establishes compatibility with an independently changed mainnet deployment.
+The two upgrades and transfer are not transactional together: a later query/send failure leaves completed upgrades installed. Review both full upgrade bundles against the deployed versions, including retained state and in-flight flows, before submission. The package test upgrades a current fixture, while a3p exercises the older predecessor deployment; neither establishes compatibility with an independently changed mainnet deployment.
 
-“Entire balance” means the amount returned by the execution-time query. Query and send are asynchronous: an intervening spend can make the send fail, and later deposits can remain. Re-evaluation queries again and can send newly arrived funds; it is not a permanent shutdown or a recurring sweep. Other settlement assets, liquidity-pool assets and contract fees are outside this transfer.
+“Entire balance” means the amount returned by the execution-time query. Query and send are asynchronous: an intervening spend can make the send fail, and later deposits can remain. Re-evaluation repeats both upgrades, queries again and can send newly arrived funds; it is not a permanent shutdown or a recurring sweep. Other settlement assets, liquidity-pool assets and contract fees are outside this transfer.
 
 ## Validation
 
@@ -70,4 +73,4 @@ The upgrade and transfer are not transactional together: a later query/send fail
 - **SwingSet test under packages:** evaluates the generated proposal against the existing deployed-contract fixture and checks the bank query and creator-generated `MsgSend`. Run `yarn test` in the same package. Its bridges are mocked, so it does not establish bank deltas.
 - **a3p integration:** [the settlement proposal](../../../a3p-integration/proposals/p:fast-usdc-settle-opco/README.md) seeds real bank USDC and BLD, executes the generated CoreEval through governance and checks the exact recipient increase, empty settlement USDC and preserved other settlement assets/pool balances. It does not reenact the historical cross-chain incident or verify ownership claims.
 
-The current a3p assertions pass despite the post-send rejection described above. They need an assertion of CoreEval completion alongside the bank deltas when that blocker is addressed.
+The a3p fixture wraps the generated behavior with a test-only fulfillment marker. It requires that marker after awaiting the full behavior, alongside the bank assertions; governance passage alone is insufficient. The unmodified predecessor-localchain proposal fails this completion assertion after sending funds. No completion marker or test storage authority is added to the production artifact.
