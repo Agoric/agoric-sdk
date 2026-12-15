@@ -19,4 +19,21 @@ printf '%s\n' "$settlement" > settlement-address.txt
 printf '%s\n' "$pool" > pool-address.txt
 
 cp /usr/src/upgrade-test-scripts/eval_submission.js .
+# Test-only wrapper: record fulfillment of the generated behavior. Governance
+# passing and bank deltas alone do not establish successful CoreEval completion.
+node --input-type=module <<'EOF'
+import { readFileSync, writeFileSync } from 'node:fs';
+const base = 'submission/eval-fast-usdc-settle-opco';
+const permit = JSON.parse(readFileSync(`${base}-permit.json`, 'utf8'));
+permit.consume.chainStorage = true;
+writeFileSync(`${base}-permit.json`, JSON.stringify(permit));
+const script = readFileSync(`${base}.js`, 'utf8');
+writeFileSync(`${base}.js`, `${script}
+async powers => {
+  await behavior(powers);
+  const node = await E(powers.consume.chainStorage).makeChildNode('testSettlementCompletion');
+  await E(node).setValue('fulfilled');
+};
+`);
+EOF
 yarn node ./eval_submission.js
