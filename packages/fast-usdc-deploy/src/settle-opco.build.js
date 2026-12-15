@@ -23,6 +23,7 @@ export const proposalBuilder = async ({ install, publishRef }) =>
               '@aglocal/fast-usdc-deploy/dist/fast-usdc.contract.bundle.js',
             ),
           ),
+          localchain: publishRef(install('@agoric/vats/src/vat-localchain.js')),
         },
       },
     ],

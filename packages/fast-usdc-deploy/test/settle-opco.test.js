@@ -10,10 +10,15 @@ import {
 } from '../src/settle-opco.core.js';
 
 const config = harden(
-  /** @type {const} */ ({ options: { fastUsdcCode: { bundleID: 'b1-test' } } }),
+  /** @type {const} */ ({
+    options: {
+      fastUsdcCode: { bundleID: 'b1-test' },
+      localchainCode: { bundleID: 'b1-localchain' },
+    },
+  }),
 );
 
-/** @param {{amount?: string, denom?: string, queryError?: Error, sendError?: Error, upgradeError?: Error}} [options] */
+/** @param {{amount?: string, denom?: string, queryError?: Error, sendError?: Error, upgradeError?: Error, localchainUpgradeError?: Error}} [options] */
 const setup = (options = {}) => {
   const {
     amount = '12634742981',
@@ -21,22 +26,49 @@ const setup = (options = {}) => {
     queryError,
     sendError,
     upgradeError,
+    localchainUpgradeError,
   } = options;
   const { brand } = makeIssuerKit('USDC');
   const queries = [];
   const sends = [];
   const upgrades = [];
+  const vatUpgrades = [];
   const privateArgs = harden({ retained: true });
   const instance = Far('instance');
   const settlementAccount = 'agoric1settlement';
   const powers = harden({
     consume: {
+      vatAdminSvc: Far('vat admin', {
+        getBundleCap: id => {
+          assert.equal(id, 'b1-localchain');
+          return Far('bundle cap');
+        },
+      }),
+      vatStore: Far('vat store', {
+        get: name => {
+          assert.equal(name, 'localchain');
+          return harden({
+            adminNode: Far('localchain admin', {
+              upgrade: (cap, opts) => {
+                vatUpgrades.push({ cap, opts });
+                if (localchainUpgradeError) throw localchainUpgradeError;
+                return harden({ incarnationNumber: 2 });
+              },
+            }),
+          });
+        },
+      }),
       fastUsdcKit: Promise.resolve(
         harden({
           instance,
           privateArgs,
           adminFacet: Far('admin', {
             upgradeContract: (bundleID, args) => {
+              assert.equal(
+                vatUpgrades.length,
+                1,
+                'localchain upgrade must complete first',
+              );
               upgrades.push({ bundleID, args });
               if (upgradeError) throw upgradeError;
               return harden({ incarnationNumber: 2 });
@@ -82,6 +114,7 @@ const setup = (options = {}) => {
       /** @type {unknown} */ (powers)
     ),
     queries,
+    vatUpgrades,
     sends,
     brand,
     settlementAccount,
@@ -95,6 +128,18 @@ test('upgrades the retained contract before querying or sending', async t => {
   await settleOpCo(ctx.powers, config);
   t.deepEqual(ctx.upgrades, [{ bundleID: 'b1-test', args: ctx.privateArgs }]);
   t.is(ctx.sends.length, 1);
+});
+
+test('localchain upgrade failure prevents contract upgrade and transfer', async t => {
+  const ctx = setup({
+    localchainUpgradeError: Error('localchain upgrade failed'),
+  });
+  await t.throwsAsync(() => settleOpCo(ctx.powers, config), {
+    message: 'localchain upgrade failed',
+  });
+  t.is(ctx.upgrades.length, 0);
+  t.is(ctx.queries.length, 0);
+  t.is(ctx.sends.length, 0);
 });
 
 test('upgrade failure prevents querying and sending', async t => {
@@ -178,21 +223,30 @@ test('builder pins the upgrade bundle and requests only its bootstrap powers', a
     sourceSpec: './settle-opco.core.js',
     getManifestCall: [
       'getManifestForSettleOpCo',
-      { installKeys: { fastUsdc: ref } },
+      { installKeys: { fastUsdc: ref, localchain: ref } },
     ],
   });
   t.deepEqual(installed, [
     '@aglocal/fast-usdc-deploy/dist/fast-usdc.contract.bundle.js',
+    '@agoric/vats/src/vat-localchain.js',
   ]);
   t.deepEqual(
-    getManifestForSettleOpCo(undefined, { installKeys: { fastUsdc: ref } }),
+    getManifestForSettleOpCo(undefined, {
+      installKeys: { fastUsdc: ref, localchain: ref },
+    }),
     {
       manifest: {
         settleOpCo: {
-          consume: { fastUsdcKit: true, zoe: true, localchain: true },
+          consume: {
+            fastUsdcKit: true,
+            zoe: true,
+            localchain: true,
+            vatAdminSvc: true,
+            vatStore: true,
+          },
         },
       },
-      options: { fastUsdcCode: ref },
+      options: { fastUsdcCode: ref, localchainCode: ref },
     },
   );
 });

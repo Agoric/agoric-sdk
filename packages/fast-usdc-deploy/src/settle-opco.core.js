@@ -23,14 +23,22 @@ const trace = makeTracer('FUSD-OpCo', true);
  * Send the entire queried USDC balance, including the unattributed remainder.
  * The approved artifact fixes the recipient; the bank query determines the amount.
  *
- * @param {{consume: Pick<(BootstrapPowers & FastUSDCCorePowers)['consume'], 'fastUsdcKit' | 'zoe' | 'localchain'>}} powers
- * @param {{options: {fastUsdcCode: {bundleID: BundleID}}}} config
+ * @param {{consume: Pick<(BootstrapPowers & FastUSDCCorePowers)['consume'], 'fastUsdcKit' | 'zoe' | 'localchain' | 'vatAdminSvc' | 'vatStore'>}} powers
+ * @param {{options: {fastUsdcCode: {bundleID: BundleID}, localchainCode: {bundleID: BundleID}}}} config
  */
 export const settleOpCo = async (
-  { consume: { fastUsdcKit, zoe, localchain } },
-  { options: { fastUsdcCode } },
+  { consume: { fastUsdcKit, zoe, localchain, vatAdminSvc, vatStore } },
+  { options: { fastUsdcCode, localchainCode } },
 ) => {
   assert(fastUsdcCode?.bundleID, 'missing Fast USDC bundle ID');
+  assert(localchainCode?.bundleID, 'missing localchain bundle ID');
+  // Upgrade first: legacy settlement accounts cannot add the sequence state
+  // needed by the predecessor's post-MsgSend notification implementation.
+  const localchainBundleCap = await E(vatAdminSvc).getBundleCap(
+    localchainCode.bundleID,
+  );
+  const { adminNode } = await E(vatStore).get('localchain');
+  await E(adminNode).upgrade(localchainBundleCap, {});
   const { instance, publicFacet, creatorFacet, adminFacet, privateArgs } =
     await fastUsdcKit;
   const upgraded = await E(adminFacet).upgradeContract(
@@ -77,14 +85,23 @@ harden(settleOpCo);
 
 /** @satisfies {BootstrapManifestPermit} */
 const permit = harden({
-  consume: { fastUsdcKit: true, zoe: true, localchain: true },
+  consume: {
+    fastUsdcKit: true,
+    zoe: true,
+    localchain: true,
+    vatAdminSvc: true,
+    vatStore: true,
+  },
 });
 
 /**
  * @param {unknown} _utils
- * @param {{installKeys: {fastUsdc: ERef<ManifestBundleRef>}}} config
+ * @param {{installKeys: {fastUsdc: ERef<ManifestBundleRef>, localchain: ERef<ManifestBundleRef>}}} config
  */
 export const getManifestForSettleOpCo = (_utils, { installKeys }) => ({
   manifest: { [settleOpCo.name]: permit },
-  options: { fastUsdcCode: installKeys.fastUsdc },
+  options: {
+    fastUsdcCode: installKeys.fastUsdc,
+    localchainCode: installKeys.localchain,
+  },
 });
