@@ -129,8 +129,10 @@ export const LocalChainAccountI = M.interface('LocalChainAccount', {
 export const prepareLocalChainAccountKit = (
   zone,
   { watch, allSettled, powersForTransfer },
-) =>
-  zone.exoClassKit(
+) => {
+  // Older durable accounts lack a lastSequence slot and cannot grow one.
+  const legacySequences = zone.weakMapStore('legacyMsgSendSequences');
+  return zone.exoClassKit(
     'LocalChainAccountKit',
     {
       account: LocalChainAccountI,
@@ -239,11 +241,22 @@ export const prepareLocalChainAccountKit = (
                   amount,
                 };
 
-                /** @type {bigint} */
-                const lastSequence = BigInt(this.state.lastSequence ?? 0) + 1n;
-
+                const { account } = this.facets;
+                const hasSequenceSlot = 'lastSequence' in this.state;
+                const previous = hasSequenceSlot
+                  ? this.state.lastSequence
+                  : legacySequences.has(account)
+                    ? legacySequences.get(account)
+                    : 0n;
+                const lastSequence = BigInt(previous) + 1n;
                 const sequence = String(lastSequence);
-                this.state.lastSequence = lastSequence;
+                if (hasSequenceSlot) {
+                  this.state.lastSequence = lastSequence;
+                } else if (legacySequences.has(account)) {
+                  legacySequences.set(account, lastSequence);
+                } else {
+                  legacySequences.init(account, lastSequence);
+                }
 
                 /** @type {IBCPacket} */
                 const packet = {
@@ -447,6 +460,7 @@ export const prepareLocalChainAccountKit = (
       },
     },
   );
+};
 /** @typedef {EReturn<EReturn<typeof prepareLocalChain>>} LocalChain */
 
 /**
