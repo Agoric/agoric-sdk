@@ -1,11 +1,34 @@
 # Fast USDC deployment
 
-CoreEval builders deploy and maintain Fast USDC through chain governance. See the [settlement disposition design and accounting](docs/settle-opco.md) for the proposed transfer to OpCo.
+This package builds governance proposals to start, upgrade, and wind down
+Fast USDC. A `*.build.js` script generates the bundles, CoreEval script, and
+permit. Governance approval precedes execution.
 
-Run the settlement boundary tests from this directory:
+See the [product overview](../fast-usdc/README.md) for the flow of funds and
+the [contract overview](../fast-usdc-contract/README.md) for the oracle feed
+and transaction lifecycle.
+
+## Fast USDC wind-down
+
+The proposed wind-down closes the pool to new deposits and borrowing, sweeps
+returned advance principal from `poolAccount` into the LP pool, and uses
+settlement funds to repay the outstanding principal that remains. It then
+pays OpCo up to the approved cap and redeems the listed FastLP positions.
+
+From the SDK root, generate the draft holder list and build the proposal:
 
 ```sh
-yarn ava test/settle-opco.test.js
+./packages/fast-usdc-deploy/scripts/make-refunds.js --api https://main.api.agoric.net --out refunds.json
+agoric run packages/fast-usdc-deploy/src/wind-down.build.js --refunds refunds.json
 ```
 
-The [a3p settlement proposal](../../a3p-integration/proposals/p:fast-usdc-settle-opco/README.md) tests the transfer against a synthetic chain's bank balances.
+Review `refunds.json` alongside its source report, `refunds.json.snapshot.json`.
+
+| For | Read |
+| --- | --- |
+| Principal repayment, payout cap, and failure modes | [Settlement design](docs/settle-opco.md) |
+| Returned advance principal | [Pool bank refunds](docs/pool-bank-refunds.md) |
+| Holder reconciliation and payout minimums | [Refund input calculation](src/utils/refund-inputs.js) |
+| Proposal ordering and authority | [Wind-down CoreEval](src/wind-down.core.js) |
+| Refund list format, redemption, and saved jobs | [Refund CoreEval](src/refund-liquidity.core.js) |
+| Individual payout recovery and retry | [Redemption helper](src/utils/liquidity-refund.js), [refund builder](src/refund-liquidity.build.js) |

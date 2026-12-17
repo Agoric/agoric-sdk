@@ -1,4 +1,7 @@
-/** @file Transfer Fast USDC's settlement USDC to OpCo by governance decision. */
+/**
+ * @file Repay FastUSDC LP principal and cap the payment to OpCo.
+ * @see {@link settleOpCo}
+ */
 import { AmountMath } from '@agoric/ertp';
 import { makeTracer } from '@agoric/internal';
 import { heapVowTools } from '@agoric/vow';
@@ -12,6 +15,7 @@ import { E } from '@endo/far';
  * @import {ManifestBundleRef} from '@agoric/deploy-script-support/src/externalTypes.js';
  * @import {ERef} from '@agoric/vow';
  * @import {BundleID} from '@agoric/swingset-vat';
+ * @typedef {{poolBankPrincipalUusdc: string, opcoCapUusdc: string}} SettlementAmounts
  */
 
 /** Reimbursement address supplied for the historical replacement payments. */
@@ -20,32 +24,35 @@ export const OPCO_ADDRESS = 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h';
 const trace = makeTracer('FUSD-OpCo', true);
 
 /**
- * Send the entire queried USDC balance, including the unattributed remainder.
- * The approved artifact fixes the recipient; the bank query determines the amount.
+ * Upgrade FastUSDC into withdrawal-only mode and repay LP principal from the
+ * specified pool-account sweep and then settlement. Pay OpCo up to the approved
+ * cap after repayment succeeds. The bank debit and credit use Cosmos x/bank.
+ * @see {@link https://docs.cosmos.network/main/build/modules/bank | Cosmos bank module}
  *
- * @param {{consume: Pick<(BootstrapPowers & FastUSDCCorePowers)['consume'], 'fastUsdcKit' | 'zoe' | 'localchain' | 'vatAdminSvc' | 'vatStore'>}} powers
- * @param {{options: {fastUsdcCode: {bundleID: BundleID}, localchainCode: {bundleID: BundleID}}}} config
+ * @param {{consume: Pick<(BootstrapPowers & FastUSDCCorePowers)['consume'], 'fastUsdcKit' | 'zoe' | 'localchain'>}} powers
+ * @param {{options: {fastUsdcCode: {bundleID: BundleID}} & SettlementAmounts}} config
  */
 export const settleOpCo = async (
-  { consume: { fastUsdcKit, zoe, localchain, vatAdminSvc, vatStore } },
-  { options: { fastUsdcCode, localchainCode } },
+  { consume: { fastUsdcKit, zoe, localchain } },
+  { options: { fastUsdcCode, poolBankPrincipalUusdc, opcoCapUusdc } },
 ) => {
   assert(fastUsdcCode?.bundleID, 'missing Fast USDC bundle ID');
-  assert(localchainCode?.bundleID, 'missing localchain bundle ID');
-  // Upgrade first: legacy settlement accounts cannot add the sequence state
-  // needed by the predecessor's post-MsgSend notification implementation.
-  const localchainBundleCap = await E(vatAdminSvc).getBundleCap(
-    localchainCode.bundleID,
-  );
-  const { adminNode } = await E(vatStore).get('localchain');
-  await E(adminNode).upgrade(localchainBundleCap, {});
+  const naturalText = /^(0|[1-9][0-9]*)$/;
+  naturalText.test(poolBankPrincipalUusdc) ||
+    Fail`Invalid pool bank principal ${poolBankPrincipalUusdc}`;
+  naturalText.test(opcoCapUusdc) || Fail`Invalid OpCo cap ${opcoCapUusdc}`;
+  const opcoCap = BigInt(opcoCapUusdc);
   const { instance, publicFacet, creatorFacet, adminFacet, privateArgs } =
     await fastUsdcKit;
   const upgraded = await E(adminFacet).upgradeContract(
     fastUsdcCode.bundleID,
-    privateArgs,
+    harden({ ...privateArgs, withdrawalOnly: true }),
   );
   trace('Fast USDC upgraded for settlement disposition', upgraded);
+  const repaid = await E(creatorFacet).repayAdvancesForWindDown(
+    BigInt(poolBankPrincipalUusdc),
+  );
+  trace('outstanding LP principal repaid', repaid);
   const { addresses } = await E(publicFacet).getStaticInfo();
   const { settlementAccount } = addresses;
   const { usdcDenom, brands } = await E(zoe).getTerms(instance);
@@ -63,23 +70,34 @@ export const settleOpCo = async (
   if (!balance || balance.denom !== usdcDenom) {
     throw Fail`Unexpected settlement balance ${balance}`;
   }
-  /^(0|[1-9][0-9]*)$/.test(balance.amount) ||
+  naturalText.test(balance.amount) ||
     Fail`Invalid settlement amount ${balance.amount}`;
-  const amount = AmountMath.make(brands.USDC, BigInt(balance.amount));
+  const available = BigInt(balance.amount);
+  const amount = AmountMath.make(
+    brands.USDC,
+    available < opcoCap ? available : opcoCap,
+  );
   trace('settlement disposition', {
     settlementAccount,
     destination: OPCO_ADDRESS,
-    amount,
+    denom: usdcDenom,
+    available,
+    amount: amount.value,
   });
   if (AmountMath.isEmpty(amount)) {
-    trace('settlement USDC balance is zero; nothing to send');
+    trace('OpCo payment amount is zero');
     return;
   }
-  const balances = await E(creatorFacet).sendFromSettlementAccount(
-    OPCO_ADDRESS,
-    amount,
-  );
-  trace('settlement disposition complete', balances);
+  try {
+    const balances = await E(creatorFacet).sendFromSettlementAccount(
+      OPCO_ADDRESS,
+      amount,
+    );
+    trace('settlement disposition complete', balances);
+  } catch (error) {
+    trace('settlement disposition failed', error);
+    throw error;
+  }
 };
 harden(settleOpCo);
 
@@ -89,19 +107,21 @@ const permit = harden({
     fastUsdcKit: true,
     zoe: true,
     localchain: true,
-    vatAdminSvc: true,
-    vatStore: true,
   },
 });
 
 /**
  * @param {unknown} _utils
- * @param {{installKeys: {fastUsdc: ERef<ManifestBundleRef>, localchain: ERef<ManifestBundleRef>}}} config
+ * @param {{installKeys: {fastUsdc: ERef<ManifestBundleRef>}} & SettlementAmounts} config
  */
-export const getManifestForSettleOpCo = (_utils, { installKeys }) => ({
+export const getManifestForSettleOpCo = (
+  _utils,
+  { installKeys, poolBankPrincipalUusdc, opcoCapUusdc },
+) => ({
   manifest: { [settleOpCo.name]: permit },
   options: {
     fastUsdcCode: installKeys.fastUsdc,
-    localchainCode: installKeys.localchain,
+    poolBankPrincipalUusdc,
+    opcoCapUusdc,
   },
 });

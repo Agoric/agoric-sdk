@@ -1,8 +1,15 @@
+/** @file Verify settlement priority, payout limits and refund dependencies. */
 import { test } from '@agoric/zoe/tools/prepare-test-env-ava.js';
 import { makeIssuerKit } from '@agoric/ertp';
 import { Far } from '@endo/far';
 import { heapVowTools } from '@agoric/vow';
 import { proposalBuilder } from '../src/settle-opco.build.js';
+import { windDownProposalBuilder } from '../src/wind-down.build.js';
+import {
+  getManifestForWindDown,
+  provideWindDownLiquidityRedemption,
+  settleForWindDown,
+} from '../src/wind-down.core.js';
 import {
   getManifestForSettleOpCo,
   OPCO_ADDRESS,
@@ -13,12 +20,13 @@ const config = harden(
   /** @type {const} */ ({
     options: {
       fastUsdcCode: { bundleID: 'b1-test' },
-      localchainCode: { bundleID: 'b1-localchain' },
+      poolBankPrincipalUusdc: '99850',
+      opcoCapUusdc: '12335103624',
     },
   }),
 );
 
-/** @param {{amount?: string, denom?: string, queryError?: Error, sendError?: Error, upgradeError?: Error, localchainUpgradeError?: Error}} [options] */
+/** @param {{amount?: string, denom?: string, queryError?: Error, sendError?: Error, upgradeError?: Error, principal?: bigint, repaymentError?: Error}} [options] */
 const setup = (options = {}) => {
   const {
     amount = '12634742981',
@@ -26,49 +34,26 @@ const setup = (options = {}) => {
     queryError,
     sendError,
     upgradeError,
-    localchainUpgradeError,
+    principal = 0n,
+    repaymentError,
   } = options;
+  let settlementAmount = amount;
   const { brand } = makeIssuerKit('USDC');
   const queries = [];
   const sends = [];
   const upgrades = [];
-  const vatUpgrades = [];
+  const repayments = [];
   const privateArgs = harden({ retained: true });
   const instance = Far('instance');
   const settlementAccount = 'agoric1settlement';
   const powers = harden({
     consume: {
-      vatAdminSvc: Far('vat admin', {
-        getBundleCap: id => {
-          assert.equal(id, 'b1-localchain');
-          return Far('bundle cap');
-        },
-      }),
-      vatStore: Far('vat store', {
-        get: name => {
-          assert.equal(name, 'localchain');
-          return harden({
-            adminNode: Far('localchain admin', {
-              upgrade: (cap, opts) => {
-                vatUpgrades.push({ cap, opts });
-                if (localchainUpgradeError) throw localchainUpgradeError;
-                return harden({ incarnationNumber: 2 });
-              },
-            }),
-          });
-        },
-      }),
       fastUsdcKit: Promise.resolve(
         harden({
           instance,
           privateArgs,
           adminFacet: Far('admin', {
             upgradeContract: (bundleID, args) => {
-              assert.equal(
-                vatUpgrades.length,
-                1,
-                'localchain upgrade must complete first',
-              );
               upgrades.push({ bundleID, args });
               if (upgradeError) throw upgradeError;
               return harden({ incarnationNumber: 2 });
@@ -78,6 +63,23 @@ const setup = (options = {}) => {
             getStaticInfo: () => harden({ addresses: { settlementAccount } }),
           }),
           creatorFacet: Far('creator', {
+            repayAdvancesForWindDown(poolBankPrincipal) {
+              assert.equal(
+                upgrades.length,
+                1,
+                'contract upgrade must precede repayment',
+              );
+              const fromSettlement = principal - poolBankPrincipal;
+              repayments.push({ poolBankPrincipal, fromSettlement });
+              if (repaymentError) throw repaymentError;
+              if (fromSettlement > 0n) {
+                const available = BigInt(settlementAmount);
+                if (available < fromSettlement)
+                  throw Error('insufficient settlement for principal');
+                settlementAmount = `${available - fromSettlement}`;
+              }
+              return harden({ brand, value: principal });
+            },
             sendFromSettlementAccount: (recipient, sent) => {
               sends.push({ recipient, amount: sent });
               if (sendError) throw sendError;
@@ -102,7 +104,7 @@ const setup = (options = {}) => {
             'upgrade must complete before querying',
           );
           return heapVowTools.asVow(() =>
-            harden({ balance: { denom, amount } }),
+            harden({ balance: { denom, amount: settlementAmount } }),
           );
         },
       }),
@@ -114,32 +116,172 @@ const setup = (options = {}) => {
       /** @type {unknown} */ (powers)
     ),
     queries,
-    vatUpgrades,
     sends,
     brand,
     settlementAccount,
     upgrades,
     privateArgs,
+    repayments,
   };
 };
 
 test('upgrades the retained contract before querying or sending', async t => {
   const ctx = setup();
   await settleOpCo(ctx.powers, config);
-  t.deepEqual(ctx.upgrades, [{ bundleID: 'b1-test', args: ctx.privateArgs }]);
+  t.deepEqual(ctx.upgrades, [
+    { bundleID: 'b1-test', args: { ...ctx.privateArgs, withdrawalOnly: true } },
+  ]);
   t.is(ctx.sends.length, 1);
 });
 
-test('localchain upgrade failure prevents contract upgrade and transfer', async t => {
+test('repays advance principal before paying only the settlement remainder to OpCo', async t => {
+  const ctx = setup({ principal: 299_739_207n });
+  await settleOpCo(ctx.powers, config);
+  t.deepEqual(ctx.repayments, [
+    { poolBankPrincipal: 99_850n, fromSettlement: 299_639_357n },
+  ]);
+  t.deepEqual(ctx.sends, [
+    {
+      recipient: OPCO_ADDRESS,
+      amount: { brand: ctx.brand, value: 12_335_103_624n },
+    },
+  ]);
+});
+
+test('repayment failure prevents both remainder query and OpCo transfer', async t => {
   const ctx = setup({
-    localchainUpgradeError: Error('localchain upgrade failed'),
+    principal: 299_739_207n,
+    repaymentError: Error('repayment failed'),
   });
-  await t.throwsAsync(() => settleOpCo(ctx.powers, config), {
-    message: 'localchain upgrade failed',
+  await t.throwsAsync(settleOpCo(ctx.powers, config), {
+    message: 'repayment failed',
   });
-  t.is(ctx.upgrades.length, 0);
+  t.deepEqual(ctx.repayments, [
+    { poolBankPrincipal: 99_850n, fromSettlement: 299_639_357n },
+  ]);
   t.is(ctx.queries.length, 0);
   t.is(ctx.sends.length, 0);
+});
+
+test('settlement shortfall never sends the available cash to OpCo', async t => {
+  const ctx = setup({ amount: '100', principal: 299_739_207n });
+  await t.throwsAsync(settleOpCo(ctx.powers, config), {
+    message: /insufficient settlement/,
+  });
+  t.is(ctx.queries.length, 0);
+  t.is(ctx.sends.length, 0);
+});
+
+test('wind-down releases redemption only after repayment and the OpCo send', async t => {
+  const ctx = setup({ principal: 299_739_207n });
+  let released = false;
+  const powers = /** @type {Parameters<typeof settleForWindDown>[0]} */ (
+    /** @type {unknown} */ ({
+      ...ctx.powers,
+      produce: {
+        fastUsdcSettlementComplete: {
+          resolve(value) {
+            t.true(value);
+            t.deepEqual(ctx.repayments, [
+              { poolBankPrincipal: 99_850n, fromSettlement: 299_639_357n },
+            ]);
+            t.is(ctx.sends.length, 1);
+            released = true;
+          },
+        },
+      },
+    })
+  );
+  await settleForWindDown(powers, config);
+  t.true(released);
+});
+
+test('wind-down propagates settlement failure through the redemption dependency', async t => {
+  const failure = Error('send outcome unknown');
+  const ctx = setup({ sendError: failure });
+  let rejected;
+  const powers = /** @type {Parameters<typeof settleForWindDown>[0]} */ (
+    /** @type {unknown} */ ({
+      ...ctx.powers,
+      produce: {
+        fastUsdcSettlementComplete: {
+          resolve() {
+            t.fail('must not enable redemptions');
+          },
+          reject(cause) {
+            rejected = cause;
+          },
+        },
+      },
+    })
+  );
+  await t.throwsAsync(settleForWindDown(powers, config), { is: failure });
+  t.is(rejected, failure);
+  let redemptionFailure;
+  const providerPowers =
+    /** @type {Parameters<typeof provideWindDownLiquidityRedemption>[0]} */ (
+      /** @type {unknown} */ ({
+        consume: { fastUsdcSettlementComplete: Promise.reject(failure) },
+        produce: {
+          fastUsdcLiquidityRedemption: {
+            reject(cause) {
+              redemptionFailure = cause;
+            },
+          },
+        },
+      })
+    );
+  await t.throwsAsync(provideWindDownLiquidityRedemption(providerPowers), {
+    is: failure,
+  });
+  t.is(redemptionFailure, failure);
+  t.is(ctx.sends.length, 1);
+});
+
+test('combined builder embeds the list and preserves the promise-space authority split', async t => {
+  const ref = harden({ bundleID: 'b1-contract' });
+  const powers = /** @type {Parameters<typeof proposalBuilder>[0]} */ (
+    /** @type {unknown} */ ({
+      install: () => ref,
+      publishRef: value => value,
+    })
+  );
+  const refunds = [
+    /** @type {const} */ ({
+      address: 'agoric1holder',
+      shares: '100',
+      minimum: '100',
+    }),
+  ];
+  const proposal = await windDownProposalBuilder(powers, refunds);
+  t.deepEqual(proposal.getManifestCall, [
+    'getManifestForWindDown',
+    {
+      installKeys: { fastUsdc: ref },
+      refunds,
+      poolBankPrincipalUusdc: '99850',
+      opcoCapUusdc: '12335103624',
+    },
+  ]);
+  const { manifest, options } = getManifestForWindDown(
+    {},
+    {
+      installKeys: { fastUsdc: ref },
+      refunds,
+      poolBankPrincipalUusdc: '99850',
+      opcoCapUusdc: '12335103624',
+    },
+  );
+  t.deepEqual(options.refunds, refunds);
+  t.deepEqual(manifest.refundLiquidity, {
+    consume: { fastUsdcLiquidityRedemption: true },
+  });
+  t.true(
+    manifest.provideWindDownLiquidityRedemption.consume
+      .fastUsdcSettlementComplete,
+  );
+  t.true(manifest.settleForWindDown.produce.fastUsdcSettlementComplete);
+  t.falsy('bankManager' in manifest.settleForWindDown.consume);
 });
 
 test('upgrade failure prevents querying and sending', async t => {
@@ -151,9 +293,11 @@ test('upgrade failure prevents querying and sending', async t => {
   t.is(ctx.sends.length, 0);
 });
 
-test('sends the entire execution-time balance to the fixed OpCo address', async t => {
+test('caps the OpCo payment at the governance-approved amount', async t => {
   const ctx = setup({ amount: '900719925474099312345' });
-  await settleOpCo(ctx.powers, config);
+  await settleOpCo(ctx.powers, {
+    options: { ...config.options, opcoCapUusdc: '12335103624' },
+  });
   t.deepEqual(ctx.queries, [
     {
       '@type': '/cosmos.bank.v1beta1.QueryBalanceRequest',
@@ -164,7 +308,7 @@ test('sends the entire execution-time balance to the fixed OpCo address', async 
   t.deepEqual(ctx.sends, [
     {
       recipient: 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h',
-      amount: { brand: ctx.brand, value: 900719925474099312345n },
+      amount: { brand: ctx.brand, value: 12_335_103_624n },
     },
   ]);
 });
@@ -223,16 +367,21 @@ test('builder pins the upgrade bundle and requests only its bootstrap powers', a
     sourceSpec: './settle-opco.core.js',
     getManifestCall: [
       'getManifestForSettleOpCo',
-      { installKeys: { fastUsdc: ref, localchain: ref } },
+      {
+        installKeys: { fastUsdc: ref },
+        poolBankPrincipalUusdc: '99850',
+        opcoCapUusdc: '12335103624',
+      },
     ],
   });
   t.deepEqual(installed, [
     '@aglocal/fast-usdc-deploy/dist/fast-usdc.contract.bundle.js',
-    '@agoric/vats/src/vat-localchain.js',
   ]);
   t.deepEqual(
     getManifestForSettleOpCo(undefined, {
-      installKeys: { fastUsdc: ref, localchain: ref },
+      installKeys: { fastUsdc: ref },
+      poolBankPrincipalUusdc: '99850',
+      opcoCapUusdc: '12335103624',
     }),
     {
       manifest: {
@@ -241,12 +390,14 @@ test('builder pins the upgrade bundle and requests only its bootstrap powers', a
             fastUsdcKit: true,
             zoe: true,
             localchain: true,
-            vatAdminSvc: true,
-            vatStore: true,
           },
         },
       },
-      options: { fastUsdcCode: ref, localchainCode: ref },
+      options: {
+        fastUsdcCode: ref,
+        poolBankPrincipalUusdc: '99850',
+        opcoCapUusdc: '12335103624',
+      },
     },
   );
 });
