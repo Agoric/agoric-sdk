@@ -84,7 +84,7 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@aglocal/fast-usdc-contract@workspace:packages/fast-usdc-contract":
+"@aglocal/fast-usdc-contract@workspace:*, @aglocal/fast-usdc-contract@workspace:packages/fast-usdc-contract":
   version: 0.0.0-use.local
   resolution: "@aglocal/fast-usdc-contract@workspace:packages/fast-usdc-contract"
   dependencies:
@@ -133,6 +133,7 @@ __metadata:
   resolution: "@aglocal/fast-usdc-deploy@workspace:packages/fast-usdc-deploy"
   dependencies:
     "@aglocal/boot": "workspace:*"
+    "@aglocal/fast-usdc-contract": "workspace:*"
     "@agoric/client-utils": "workspace:*"
     "@agoric/cosmic-proto": "workspace:*"
     "@agoric/deploy-script-support": "workspace:*"
