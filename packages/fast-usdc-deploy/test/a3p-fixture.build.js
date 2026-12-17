@@ -6,8 +6,10 @@ import { makeHelpers } from '@agoric/deploy-script-support';
 import { build } from 'esbuild';
 import { copyFile, writeFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
+/* eslint-disable import/no-relative-packages -- The SDK builder reads source files from the standalone a3p proposal. */
 import { RefundsShape } from '../../../a3p-integration/proposals/h:fast-usdc-wind-up/accounting-files.js';
 import { fixture } from '../../../a3p-integration/proposals/h:fast-usdc-wind-up/fixture.js';
+/* eslint-enable import/no-relative-packages */
 import { toExternalConfig } from '../src/utils/config-marshal.js';
 import { windDownProposalBuilder } from '../src/wind-down.build.js';
 import { getManifestForSeed } from './a3p-seed.core.js';
