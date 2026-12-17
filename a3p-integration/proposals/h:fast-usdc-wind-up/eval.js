@@ -15,12 +15,12 @@ import {
   makeVstorageKit,
   retryUntilCondition,
 } from '@agoric/client-utils';
-import { makeBalanceReader } from './balances.js';
 import { mustMatch } from '@endo/patterns';
 import { BalanceSnapshotShape } from './accounting-files.js';
+import { makeBalanceReader } from './balances.js';
 import { fixture } from './fixture.js';
-import { SEED_COMPLETION } from './seed-submission/eval-fast-usdc-seed-completion-paths.mjs';
-import { toLegible } from './seed-submission/eval-fast-usdc-seed-config-marshal.mjs';
+import { SEED_COMPLETION } from './seed-submission/eval-fast-usdc-seed-completion-paths.js';
+import { toLegible } from './seed-submission/eval-fast-usdc-seed-config-marshal.js';
 
 const fundingUrl = new URL(
   './seed-submission/eval-fast-usdc-seed-funding.json',
@@ -32,8 +32,8 @@ const main = async ({
   readFile: read = readFile,
   writeFile: write = writeFile,
   evalBundles = a3p.evalBundles,
-  fetch = globalThis.fetch,
-  setTimeout = globalThis.setTimeout,
+  fetch: fetchUrl = fetch,
+  setTimeout: schedule = setTimeout,
   chainId = a3p.CHAINID,
   openingBalancesUrl = new URL('./opening-balances.json', import.meta.url),
 } = {}) => {
@@ -41,7 +41,7 @@ const main = async ({
     const agd = a3p.makeAgd({ execFileSync: run }).withOpts({
       keyringBackend: 'test',
     });
-    const vstorageKit = makeVstorageKit({ fetch }, LOCAL_CONFIG);
+    const vstorageKit = makeVstorageKit({ fetch: fetchUrl }, LOCAL_CONFIG);
     const { readAccounts, captureBalances } = makeBalanceReader({
       query: agd.readOnly().query,
       vstorageKit,
@@ -70,7 +70,12 @@ const main = async ({
       () => vstorageKit.readPublished(SEED_COMPLETION),
       status => status === 'fulfilled',
       'fixture setup completion',
-      { maxRetries: 60, retryIntervalMs: 1_000, setTimeout, log: () => {} },
+      {
+        maxRetries: 60,
+        retryIntervalMs: 1_000,
+        setTimeout: schedule,
+        log: () => {},
+      },
     );
     const opening = await captureBalances(fixture);
     const snapshot = harden({ ...opening, metrics: { ...opening.metrics } });

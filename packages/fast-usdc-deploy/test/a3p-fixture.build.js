@@ -86,11 +86,11 @@ const buildFixture = async (homeP, endowments) => {
     );
     await copyFile(
       new URL('./a3p-completion-paths.js', import.meta.url),
-      `${prefix}-completion-paths.mjs`,
+      `${prefix}-completion-paths.js`,
     );
     await copyFile(
       new URL('../src/utils/config-marshal.js', import.meta.url),
-      `${prefix}-config-marshal.mjs`,
+      `${prefix}-config-marshal.js`,
     );
     return;
   }
