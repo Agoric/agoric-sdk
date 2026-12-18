@@ -53,7 +53,8 @@ cd ../..
 yarn synthetic-chain test --start fast-usdc-wind-up -m fast-usdc-wind-up --exact
 ```
 
-The harness runs `eval.sh`, which invokes [eval.js](eval.js). The script reads
+The harness runs [eval.js](eval.js) from `test.sh` so the synthetic bank accounts
+stay in this test's chain. The script reads
 `fixture.js` and the generated funding plan, funds the synthetic-chain
 accounts, and submits `seed-submission` to set up the pool. Once setup completes,
 it saves `opening-balances.json` and submits the wind-down from `submission`.

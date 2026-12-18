@@ -2,7 +2,7 @@
 /**
  * @file Fund the fixture and submit the FastUSDC wind-down.
  *
- * Usage: Run `./eval.sh` in the a3p harness. See `README.md` for the fixture
+ * Usage: Run `./test.sh` in the a3p harness. See `README.md` for the fixture
  * inputs and outputs.
  */
 import '@endo/init/debug.js';
