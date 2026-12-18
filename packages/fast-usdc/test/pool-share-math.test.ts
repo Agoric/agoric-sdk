@@ -1,3 +1,4 @@
+/** @file Verify pool-share calculations, liquidity limits, and accounting properties. */
 import { test } from '@agoric/zoe/tools/prepare-test-env-ava.js';
 import { testProp, fc } from '@fast-check/ava';
 import { AmountMath, makeIssuerKit, type Amount } from '@agoric/ertp';
@@ -201,6 +202,29 @@ test('withdrawal during advance can fail', t => {
   t.throws(() => withdrawCalc(state1, proposal, alloc, encumbered), {
     message: /cannot withdraw .* stand by/,
   });
+});
+
+test('withdrawal checks the full payout against available liquidity', t => {
+  const { USDC, PoolShares } = brands;
+  const shareWorth = makeRatioFromAmounts(
+    make(USDC, 101n),
+    make(PoolShares, 101n),
+  );
+  const proposal = harden({
+    give: { PoolShare: make(PoolShares, 80n) },
+    want: { USDC: make(USDC, 1n) },
+  });
+  // The minimum fits, but the full 80 USDC payout does not.
+  t.throws(
+    () =>
+      withdrawCalc(
+        shareWorth,
+        proposal,
+        harden({ USDC: make(USDC, 50n) }),
+        make(USDC, 50n),
+      ),
+    { message: /cannot withdraw .* stand by/ },
+  );
 });
 
 const scaleAmount = (frac: number, amount: Amount<'nat'>) => {
