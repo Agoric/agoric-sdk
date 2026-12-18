@@ -4,7 +4,13 @@ Development package for the Fast USDC product. Here in agoric-sdk as a
 convenience for integration testing and iterating on the SDK affordances
 required for the product.
 
+Contract internals are described in [fast-usdc-contract](../fast-usdc-contract/README.md).
+For governance proposals, upgrades, and liquidity-pool shutdown/refunds, start with
+[fast-usdc-deploy](../fast-usdc-deploy/README.md#fast-usdc-wind-down).
+
 # Factoring
+
+These notes describe the original packaging constraints and migration plan.
 
 This package is meant to contain all the code for the Fast USDC product.
 However, there are some constraints:
