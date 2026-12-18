@@ -21,6 +21,7 @@
   },
   "devDependencies": {
     "@aglocal/boot": "workspace:*",
+    "@aglocal/fast-usdc-contract": "workspace:*",
     "@agoric/swing-store": "workspace:*",
     "@agoric/vats": "workspace:*",
     "@endo/promise-kit": "^1.2.1",
