@@ -49,6 +49,11 @@ export type Submission = {
   allowNonCash?: true;
   /** Running flows, named as stuck, that the flow may start beside. */
   allowRunning?: string[];
+  /**
+   * For payouts: how many submissions, one per portfolio, may be in flight
+   * at once, this one included; one if absent.
+   */
+  maxInFlight?: number;
 };
 
 const COSMOS_CHAINS = new Set(['agoric', 'noble']);

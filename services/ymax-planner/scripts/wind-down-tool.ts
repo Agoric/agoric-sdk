@@ -1,7 +1,8 @@
 #!/usr/bin/env -S node --import ts-blank-space/register
 /* global process */
 /**
- * @file Generate and submit ymax wind-down flows, one at a time (AGO-1813).
+ * @file Generate and submit ymax wind-down flows, one at a time, except that
+ * payouts of different portfolios may overlap with `--max-in-flight` (AGO-1813).
  *
  * Commands (see `usage` below):
  *
@@ -184,7 +185,7 @@ const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
   report [--phase <p>] [--json]        plan every portfolio (read-only)
   next [--phase <p>] [--portfolio <id> [--dust-override [--max-step-gas <usd>]]
        [--slippage-override <bps>] [--allow-non-cash]
-       [--allow-running <flowN,...>]]
+       [--allow-running <flowN,...>] [--max-in-flight <n>]]
                                        write the next submission file
                                        (the smallest ready one, or <id>);
                                        --dust-override, for testing, acts
@@ -201,10 +202,14 @@ const usage = `Usage: ./scripts/wind-down-tool.ts <command> [options]
                                        positions or reward tokens;
                                        --allow-running starts beside
                                        these running flows, known to be
-                                       stuck (any other still blocks)
+                                       stuck (any other still blocks);
+                                       --max-in-flight, withdraw phase
+                                       only, lets up to <n> payouts of
+                                       different portfolios run at once
   submit <file> --confirm <digest> [--dry-run]
-  status                               show the flow in flight
-  ack-failure                          clear a failed or unknown submission
+  status                               show the flows in flight
+  ack-failure [--portfolio <id>]       clear a failed or unknown submission
+                                       (name it when several are in flight)
 
 Phases (--phase, for report and next; submit reads it from the file):
   exit  take every Aave, Compound and Morpho position into the account on
@@ -287,15 +292,31 @@ type FlowRef = {
   flowKey?: string;
 };
 type ToolState = {
-  inFlight?: FlowRef;
+  /**
+   * Submissions whose outcome YDS hasn't reported yet: at most one, except
+   * in the withdraw phase with `--max-in-flight`, at most one per portfolio.
+   */
+  inFlight: FlowRef[];
   /** `settledAt`: when the tool saw how it ended. */
   history: (FlowRef & { outcome: string; settledAt?: string })[];
 };
 
-const readState = (): ToolState =>
-  existsSync(statePath)
-    ? parseWithBigints<ToolState>(readFileSync(statePath, 'utf8'))
-    : { history: [] };
+/** Withdraws only touch the portfolio's own accounts: they may overlap. */
+const CONCURRENT_PHASES: readonly WindDownPhase[] = ['withdraw'];
+const MAX_IN_FLIGHT_CEILING = 20;
+
+const readState = (): ToolState => {
+  if (!existsSync(statePath)) return { inFlight: [], history: [] };
+  const state = parseWithBigints<
+    Omit<ToolState, 'inFlight'> & { inFlight?: FlowRef | FlowRef[] }
+  >(readFileSync(statePath, 'utf8'));
+  // Before concurrent withdraws, `inFlight` was a single submission.
+  const { inFlight } = state;
+  return {
+    ...state,
+    inFlight: Array.isArray(inFlight) ? inFlight : inFlight ? [inFlight] : [],
+  };
+};
 const writeState = (state: ToolState) => {
   mkdirSync(stateDir, { recursive: true });
   writeFileSync(statePath, `${stringifyCanonical(state, 2)}\n`);
@@ -1563,61 +1584,109 @@ const lookUpActivity = async (ref: FlowRef): Promise<ActivityLookup> => {
 };
 
 /**
- * Return an exit code if a wind-down submission blocks the next one. YDS
- * says how a broadcast submission ended; nothing else is consulted.
+ * Settle every submission in flight whose outcome YDS reports, then return an
+ * exit code if what remains blocks a new submission: one needing attention
+ * always does; otherwise one in flight for the same portfolio, or as many in
+ * flight as `maxInFlight`. YDS says how a broadcast submission ended; nothing
+ * else is consulted.
  */
-const checkLock = async (state: ToolState): Promise<number | undefined> => {
-  const { inFlight } = state;
-  if (!inFlight) return undefined;
-  const release = (outcome: string) => {
-    state.history.push({
-      ...inFlight,
-      outcome,
-      settledAt: new Date().toISOString(),
-    });
-    delete state.inFlight;
-    writeState(state);
-  };
-  const label = `${inFlight.portfolioKey} (${inFlight.phase}, tx ${inFlight.txHash ?? 'unsigned'})`;
-  if (!inFlight.txHash) {
-    // The tool stopped between taking the lock and recording the signed
-    // hash: nothing was broadcast by this tool.
+const checkLock = async (
+  state: ToolState,
+  {
+    portfolioKey,
+    maxInFlight = 1,
+  }: {
+    portfolioKey?: string;
+    maxInFlight?: number;
+  } = {},
+): Promise<number | undefined> => {
+  let attention = false;
+  for (const inFlight of [...state.inFlight]) {
+    const release = (outcome: string) => {
+      state.history.push({
+        ...inFlight,
+        outcome,
+        settledAt: new Date().toISOString(),
+      });
+      state.inFlight = state.inFlight.filter(f => f !== inFlight);
+      writeState(state);
+    };
+    const label = `${inFlight.portfolioKey} (${inFlight.phase}, tx ${inFlight.txHash ?? 'unsigned'})`;
+    if (!inFlight.txHash) {
+      // The tool stopped between taking the lock and recording the signed
+      // hash: nothing was broadcast by this tool.
+      console.log(
+        `❓ ${label}: no transaction was recorded. Check the planner wallet's transactions, then run ack-failure.`,
+      );
+      attention = true;
+      continue;
+    }
+    if (!inFlight.ydsPosted) {
+      inFlight.ydsPosted = await postYdsTransaction(inFlight.txHash);
+      writeState(state);
+    }
+    const ageMs = Date.now() - Date.parse(inFlight.submittedAt);
+    const verdict = judgeActivity(await lookUpActivity(inFlight), ageMs);
+    if ('flowKey' in verdict && verdict.flowKey && !inFlight.flowKey) {
+      inFlight.flowKey = verdict.flowKey;
+      writeState(state);
+    }
+    const flowLabel = inFlight.flowKey ? `${label} ${inFlight.flowKey}` : label;
+    switch (verdict.kind) {
+      case 'done':
+        console.log(`✅ ${flowLabel} done`);
+        release('done');
+        break;
+      case 'never':
+        console.log(
+          `❌ ${flowLabel} ${verdict.reason}. No flow started; lock released.`,
+        );
+        release(verdict.reason);
+        break;
+      case 'attention':
+        console.log(
+          `❌ ${flowLabel}: ${verdict.reason}. Investigate, then run ack-failure.`,
+        );
+        attention = true;
+        break;
+      default:
+        console.log(`⏳ ${flowLabel}: ${verdict.reason}; waiting.`);
+    }
+  }
+  if (attention) return EXIT.refused;
+  if (
+    portfolioKey &&
+    state.inFlight.some(f => f.portfolioKey === portfolioKey)
+  ) {
+    console.log(`${portfolioKey} already has a submission in flight.`);
+    return EXIT.waiting;
+  }
+  if (state.inFlight.length >= maxInFlight) {
+    if (maxInFlight > 1) {
+      console.log(`${state.inFlight.length} in flight, the most allowed.`);
+    }
+    return EXIT.waiting;
+  }
+  return undefined;
+};
+
+/** `--max-in-flight`: 1 unless the phase may overlap; undefined if invalid. */
+const parseMaxInFlight = (phase: WindDownPhase, value: string | undefined) => {
+  if (value === undefined) return 1;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > MAX_IN_FLIGHT_CEILING) {
     console.log(
-      `❓ ${label}: no transaction was recorded. Check the planner wallet's transactions, then run ack-failure.`,
+      `--max-in-flight must be a whole number from 1 to ${MAX_IN_FLIGHT_CEILING}.`,
     );
-    return EXIT.refused;
+    return undefined;
   }
-  if (!inFlight.ydsPosted) {
-    inFlight.ydsPosted = await postYdsTransaction(inFlight.txHash);
-    writeState(state);
+  if (n > 1 && !CONCURRENT_PHASES.includes(phase)) {
+    console.log(
+      `--max-in-flight above 1 applies to the ${CONCURRENT_PHASES.join(', ')} phase only.`,
+    );
+    return undefined;
   }
-  const ageMs = Date.now() - Date.parse(inFlight.submittedAt);
-  const verdict = judgeActivity(await lookUpActivity(inFlight), ageMs);
-  if ('flowKey' in verdict && verdict.flowKey && !inFlight.flowKey) {
-    inFlight.flowKey = verdict.flowKey;
-    writeState(state);
-  }
-  const flowLabel = inFlight.flowKey ? `${label} ${inFlight.flowKey}` : label;
-  switch (verdict.kind) {
-    case 'done':
-      console.log(`✅ ${flowLabel} done`);
-      release('done');
-      return undefined;
-    case 'never':
-      console.log(
-        `❌ ${flowLabel} ${verdict.reason}. No flow started; lock released.`,
-      );
-      release(verdict.reason);
-      return undefined;
-    case 'attention':
-      console.log(
-        `❌ ${flowLabel}: ${verdict.reason}. Investigate, then run ack-failure.`,
-      );
-      return EXIT.refused;
-    default:
-      console.log(`⏳ ${flowLabel}: ${verdict.reason}; waiting.`);
-      return EXIT.waiting;
-  }
+  return n;
 };
 
 // ----- output -----
@@ -1849,7 +1918,14 @@ const cmdNext = async (
   slippageOverride: string | undefined,
   allowNonCash: boolean,
   allowRunningArg: string | undefined,
+  maxInFlightArg?: string,
 ) => {
+  const maxInFlight = parseMaxInFlight(phase, maxInFlightArg);
+  if (maxInFlight === undefined) return EXIT.error;
+  if (maxInFlight > 1 && !only) {
+    console.log('--max-in-flight above 1 needs --portfolio.');
+    return EXIT.error;
+  }
   const allowRunning = allowRunningArg?.split(',').map(f => f.trim()) ?? [];
   if (allowRunningArg !== undefined) {
     if (!only) {
@@ -1907,11 +1983,14 @@ const cmdNext = async (
       return EXIT.error;
     }
   }
+  const target = only && (/^\d+$/.test(only) ? `portfolio${only}` : only);
   const state = readState();
-  const locked = await checkLock(state);
+  const locked = await checkLock(state, {
+    ...(target && { portfolioKey: target }),
+    maxInFlight,
+  });
   if (locked !== undefined) return locked;
 
-  const target = only && (/^\d+$/.test(only) ? `portfolio${only}` : only);
   const picked = target
     ? await pickTarget(
         phase,
@@ -1946,6 +2025,7 @@ const cmdNext = async (
     ...(maxPriceGapBps !== undefined && { maxPriceGapBps }),
     ...(allowNonCash && { allowNonCash: true as const }),
     ...(allowRunning.length && { allowRunning }),
+    ...(maxInFlight > 1 && { maxInFlight }),
   };
   const digest = digestOf(submission);
   const dir = join(stateDir, 'submissions');
@@ -1992,11 +2072,21 @@ const cmdSubmit = async (
     );
     return EXIT.refused;
   }
+  const maxInFlight = parseMaxInFlight(
+    submission.phase,
+    submission.maxInFlight === undefined
+      ? undefined
+      : `${submission.maxInFlight}`,
+  );
+  if (maxInFlight === undefined) return EXIT.refused;
+  const confirmed = submission.plan;
   const state = readState();
-  const locked = await checkLock(state);
+  const locked = await checkLock(state, {
+    portfolioKey: confirmed.portfolioKey,
+    maxInFlight,
+  });
   if (locked !== undefined) return locked;
 
-  const confirmed = submission.plan;
   if (isExcluded(submission.phase, confirmed.portfolioKey)) {
     console.log(
       `Refused: ${confirmed.portfolioKey} is excluded by ${excludeVar}.`,
@@ -2106,14 +2196,15 @@ const cmdSubmit = async (
   }
   console.log(`Signing as ${address}`);
   // Take the lock before signing: once broadcast, the next submission must
-  // wait until YDS says how this one ended.
+  // wait until YDS says how this one ended (or, with --max-in-flight, only
+  // the next one for this portfolio, and any beyond the most allowed).
   const inFlight: FlowRef = {
     portfolioKey: fresh.portfolioKey,
     phase: submission.phase,
     digest,
     submittedAt: new Date().toISOString(),
   };
-  state.inFlight = inFlight;
+  state.inFlight.push(inFlight);
   writeState(state);
 
   // Sign first, so that the hash is recorded and reported to YDS even if the
@@ -2169,7 +2260,7 @@ const cmdSubmit = async (
     if (err instanceof TxRejectedError || !inFlight.txHash) {
       // Rejected by CheckTx, or failed before anything was signed.
       state.history.push({ ...inFlight, outcome: `not sent: ${message}` });
-      delete state.inFlight;
+      state.inFlight = state.inFlight.filter(f => f !== inFlight);
       writeState(state);
       console.log(
         `❌ ${fresh.portfolioKey}: not sent: ${message}. Lock released.`,
@@ -2195,26 +2286,41 @@ const cmdSubmit = async (
 
 const cmdStatus = async () => {
   const state = readState();
-  if (!state.inFlight) {
+  if (!state.inFlight.length) {
     console.log(`No submission in flight. ${state.history.length} in history.`);
     return EXIT.ok;
   }
-  return (await checkLock(state)) ?? EXIT.ok;
+  const code = await checkLock(state, {
+    maxInFlight: Number.MAX_SAFE_INTEGER,
+  });
+  if (code !== undefined) return code;
+  return state.inFlight.length ? EXIT.waiting : EXIT.ok;
 };
 
-const cmdAckFailure = () => {
+const cmdAckFailure = (only: string | undefined) => {
   const state = readState();
-  if (!state.inFlight) {
+  if (!state.inFlight.length) {
     console.log('No flow in flight.');
     return EXIT.ok;
   }
-  state.history.push({
-    ...state.inFlight,
-    outcome: 'cleared by ack-failure',
-  });
-  delete state.inFlight;
+  const target = only && (/^\d+$/.test(only) ? `portfolio${only}` : only);
+  if (!target && state.inFlight.length > 1) {
+    console.log(
+      `Several submissions in flight (${state.inFlight.map(f => f.portfolioKey).join(', ')}): name one with --portfolio.`,
+    );
+    return EXIT.error;
+  }
+  const cleared = target
+    ? state.inFlight.find(f => f.portfolioKey === target)
+    : state.inFlight[0];
+  if (!cleared) {
+    console.log(`No submission in flight for ${target}.`);
+    return EXIT.error;
+  }
+  state.history.push({ ...cleared, outcome: 'cleared by ack-failure' });
+  state.inFlight = state.inFlight.filter(f => f !== cleared);
   writeState(state);
-  console.log('Cleared.');
+  console.log(`Cleared ${cleared.portfolioKey}.`);
   return EXIT.ok;
 };
 
@@ -2231,6 +2337,7 @@ const { positionals, values } = parseArgs({
     'slippage-override': { type: 'string' },
     'allow-non-cash': { type: 'boolean' },
     'allow-running': { type: 'string' },
+    'max-in-flight': { type: 'string' },
     phase: { type: 'string', default: 'exit' },
   },
 });
@@ -2255,6 +2362,7 @@ const run = async (): Promise<number> => {
         values['slippage-override'],
         !!values['allow-non-cash'],
         values['allow-running'],
+        values['max-in-flight'],
       );
     case 'submit':
       if (rest.length !== 1) break;
@@ -2262,7 +2370,7 @@ const run = async (): Promise<number> => {
     case 'status':
       return cmdStatus();
     case 'ack-failure':
-      return cmdAckFailure();
+      return cmdAckFailure(values.portfolio);
     default:
   }
   console.error(usage);
