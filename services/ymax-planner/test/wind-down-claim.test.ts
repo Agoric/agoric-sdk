@@ -203,6 +203,23 @@ test('unpriced, unconfigured and overclaimed entitlements are only reported', t 
   );
 });
 
+test('an entitlement whose claim reverts is only reported', t => {
+  const p = plan([
+    usdcReward(5, {
+      claimRevert:
+        'execution reverted: "ERC20: transfer amount exceeds balance"',
+    }),
+  ]);
+  decided(t, p.decisions, [
+    {
+      action: 'report-only',
+      reason:
+        /the claim reverts: execution reverted: "ERC20: transfer amount exceeds balance"/,
+    },
+  ]);
+  t.is(p.steps.length, 0);
+});
+
 test('claims wait for a root that includes rewards until the last exit', t => {
   // Proofs for another root than the distributor's would revert.
   decided(t, plan([usdcReward(5, { root: '0xdead' })]).decisions, [

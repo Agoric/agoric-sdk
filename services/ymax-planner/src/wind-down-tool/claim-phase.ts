@@ -75,6 +75,8 @@ export type MerklEntitlement = {
   pendingUusd?: Uusd;
   /** Why it couldn't be priced. */
   priceError?: string;
+  /** Why a claim of it reverts now, if a simulation says it does. */
+  claimRevert?: string;
 };
 
 /** The Merkl distributor of a chain, as observed. */
@@ -233,6 +235,10 @@ export const planClaimPhase = ({
     }
     if (!merklChains[chain]?.distributor) {
       decide('report-only', `no Merkl distributor configured on ${chain}`);
+      continue;
+    }
+    if (e.claimRevert) {
+      decide('report-only', `the claim reverts: ${e.claimRevert}`);
       continue;
     }
     if (e.claimableUusd === undefined) {

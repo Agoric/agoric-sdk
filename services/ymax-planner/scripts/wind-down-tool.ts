@@ -626,6 +626,7 @@ const MERKL_DISTRIBUTOR_ABI = [
   'function claimed(address user, address token) view returns (uint208 amount, uint48 timestamp, bytes32 merkleRoot)',
   'function endOfDisputePeriod() view returns (uint48)',
   'function disputePeriod() view returns (uint48)',
+  'function claim(address[] users, address[] tokens, uint256[] amounts, bytes32[][] proofs)',
 ];
 /** The distributor's dispute period is counted in these, as are its roots. */
 const MERKL_EPOCH_MS = 3_600_000;
@@ -765,6 +766,7 @@ const getMerklEntitlements = async (
       const tokenId = r.token.address;
       // On chain, rather than the API's `claimed`, which can lag.
       let claimedAmount = BigInt(r.claimed ?? 0);
+      let claimRevert: string | undefined;
       const { distributor } = await getMerklRootState(chain);
       if (distributor) {
         const md = new Contract(
@@ -773,6 +775,23 @@ const getMerklEntitlements = async (
           providers[chainIds[chain]],
         );
         [claimedAmount] = await md.claimed(accountAddress, tokenId);
+        // The claim as the account would send it: a reward the distributor
+        // can't pay (e.g. an underfunded Merkl wrapper) reverts here, and
+        // would fail the flow.
+        if (cumulativeAmount > claimedAmount && r.proofs?.length) {
+          try {
+            await md.claim.staticCall(
+              [accountAddress],
+              [tokenId],
+              [cumulativeAmount],
+              [r.proofs],
+              { from: accountAddress },
+            );
+          } catch (err) {
+            if (err?.code !== 'CALL_EXCEPTION') throw err;
+            claimRevert = redact(err.shortMessage ?? err.message);
+          }
+        }
       }
       // A Merkl wrapper pays out its underlying token, one for one.
       let payout: MerklToken = r.token;
@@ -826,6 +845,7 @@ const getMerklEntitlements = async (
         ...(claimableUusd !== undefined && { claimableUusd }),
         ...(pendingUusd !== undefined && { pendingUusd }),
         ...(priceError && { priceError }),
+        ...(claimRevert && { claimRevert }),
       });
     }
   }
