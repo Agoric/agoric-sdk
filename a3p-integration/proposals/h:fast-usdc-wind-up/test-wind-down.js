@@ -16,8 +16,10 @@ import { AmountMath as m } from '@agoric/ertp';
 import { BalanceSnapshotShape, RefundsShape } from './accounting-files.js';
 import { makeBalanceReader } from './balances.js';
 import { fixture } from './fixture.js';
-import { WIND_DOWN_COMPLETION } from './seed-submission/eval-fast-usdc-seed-completion-paths.js';
-import * as configMarshal from './seed-submission/eval-fast-usdc-seed-config-marshal.js';
+/* eslint-disable require-extensions/require-extensions -- evalBundles submits top-level .js files as CoreEvals. */
+import { WIND_DOWN_COMPLETION } from './seed-submission/eval-fast-usdc-seed-completion-paths.mjs';
+import * as configMarshal from './seed-submission/eval-fast-usdc-seed-config-marshal.mjs';
+/* eslint-enable require-extensions/require-extensions */
 
 /**
  * @import {Passable} from '@endo/marshal';

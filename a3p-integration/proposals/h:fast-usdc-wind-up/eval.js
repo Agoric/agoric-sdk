@@ -19,8 +19,10 @@ import { mustMatch } from '@endo/patterns';
 import { BalanceSnapshotShape } from './accounting-files.js';
 import { makeBalanceReader } from './balances.js';
 import { fixture } from './fixture.js';
-import { SEED_COMPLETION } from './seed-submission/eval-fast-usdc-seed-completion-paths.js';
-import { toLegible } from './seed-submission/eval-fast-usdc-seed-config-marshal.js';
+/* eslint-disable require-extensions/require-extensions -- evalBundles submits top-level .js files as CoreEvals. */
+import { SEED_COMPLETION } from './seed-submission/eval-fast-usdc-seed-completion-paths.mjs';
+import { toLegible } from './seed-submission/eval-fast-usdc-seed-config-marshal.mjs';
+/* eslint-enable require-extensions/require-extensions */
 
 const fundingUrl = new URL(
   './seed-submission/eval-fast-usdc-seed-funding.json',
