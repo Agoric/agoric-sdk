@@ -34,7 +34,6 @@ import {
 import { Fail } from '@endo/errors';
 import type { ForwardInfo } from '@agoric/orchestration';
 import { configurations } from '../src/utils/deploy-config.js';
-import { OPCO_ADDRESS } from '../src/settle-opco.core.js';
 import {
   makeWalletFactoryContext,
   type WalletFactoryTestContext,
@@ -1231,8 +1230,11 @@ test.serial(
       t.context;
     const { settlementAccount } = readPublished('fastUsdc');
     const since = bridgeUtils.getOutboundMessages(BridgeId.VLOCALCHAIN).length;
+    const opcoAddress = 'agoric19uscwxdac6cf6z7d5e26e0jm0lgwstc47cpll8';
     await evalProposal(
       buildProposal('@aglocal/fast-usdc-deploy/src/settle-opco.build.js', [
+        '--opco-address',
+        opcoAddress,
         '--pool-bank-principal-uusdc',
         '0',
       ]),
@@ -1260,7 +1262,7 @@ test.serial(
           {
             '@type': '/cosmos.bank.v1beta1.MsgSend',
             fromAddress: settlementAccount,
-            toAddress: OPCO_ADDRESS,
+            toAddress: opcoAddress,
             amount: [{ denom, amount: '10' }],
           },
         ],
