@@ -5,7 +5,9 @@ import { checkGas, medianBigint } from '../src/wind-down-tool/gas-gate.ts';
 import {
   BLD_PER_STEP_UBLD,
   DEFAULT_THRESHOLDS,
+  atExpectedGas,
   decidePrincipalPosition,
+  dustStepGasUusd,
   exitMinimum,
   formatUsd,
   MAX_MINIMUM_BEARING_SHARES,
@@ -533,4 +535,37 @@ test('compareWithConfirmed tolerates drifting chunks and share counts', t => {
   t.true(problems.some(p => /shares moved by more than 100 bps/.test(p)));
   // Now an exit, not a chunk.
   t.regex(compareWithConfirmed(confirmed, chunk(1e7))[0], /steps changed/);
+});
+
+test('atExpectedGas: judge dust at no more than the usual base fee', t => {
+  const ETH_LIMIT = 198_900_000n;
+  const conditions = (currentWei: bigint, stepGasUsd: number) => ({
+    gas: checkGas('Ethereum', currentWei),
+    stepGasUusd: usd(stepGasUsd),
+  });
+  // A spike: 0.5 gwei, $0.50 a step. Usual: 0.1 gwei, so $0.10 a step.
+  const spike = atExpectedGas(conditions(500_000_000n, 0.5), 100_000_000n);
+  t.true(spike.gas.ok);
+  t.is(spike.gas.currentWei, 100_000_000n);
+  t.is(dustStepGasUusd(spike), usd(0.1));
+  // The spike gate alone would only scale down to its limit.
+  t.is(
+    dustStepGasUusd(conditions(500_000_000n, 0.5)),
+    (usd(0.5) * ETH_LIMIT) / 500_000_000n,
+  );
+  // Below the usual base fee, the current one stands.
+  const calm = atExpectedGas(conditions(50_000_000n, 0.05), 100_000_000n);
+  t.is(dustStepGasUusd(calm), usd(0.05));
+  // A $1.05 position: dust at the spike's limit, not at usual gas.
+  const decideAt = (c: ChainConditions) =>
+    decidePrincipalPosition({
+      place: 'ERC4626_morphoGauntletUsdcRwa_Ethereum',
+      chain: 'Ethereum',
+      balanceUusd: usd(1.05),
+      market: { liquidityUusd: usd(1e9), tvlUusd: usd(1e10) },
+      conditions: c,
+      thresholds: DEFAULT_THRESHOLDS,
+    }).action;
+  t.is(decideAt(conditions(500_000_000n, 0.5)), 'dust');
+  t.is(decideAt(spike), 'exit');
 });

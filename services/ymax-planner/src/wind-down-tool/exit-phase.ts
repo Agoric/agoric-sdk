@@ -127,6 +127,31 @@ export const dustStepGasUusd = ({ gas, stepGasUusd }: ChainConditions) =>
     ? stepGasUusd
     : (stepGasUusd * gas.limitWei) / gas.currentWei;
 
+/**
+ * The chain's conditions at the gas we expect to exit at: the base fee now,
+ * or a low base fee a wind-down can wait for (`usualWei`, e.g. the 30-day
+ * 25th percentile) if it is higher now than that, scaling the whole step
+ * estimate by the base fee, roughly. For judging which positions are dust for
+ * good: one that is dust now but not at low gas waits for cheaper gas rather
+ * than being left behind, and a spike can't make real holdings look like
+ * dust.
+ */
+export const atExpectedGas = (
+  conditions: ChainConditions,
+  usualWei: bigint,
+): ChainConditions => {
+  const { gas, stepGasUusd } = conditions;
+  const expectedWei = gas.currentWei < usualWei ? gas.currentWei : usualWei;
+  return harden({
+    ...conditions,
+    gas: { ...gas, currentWei: expectedWei, ok: true },
+    stepGasUusd:
+      gas.currentWei > expectedWei
+        ? (stepGasUusd * expectedWei) / gas.currentWei
+        : stepGasUusd,
+  });
+};
+
 /** What the contract publishes about a portfolio, as far as planning needs. */
 export type PortfolioStatusView = {
   positionKeys: string[];

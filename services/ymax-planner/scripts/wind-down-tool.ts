@@ -81,6 +81,7 @@ import { getEvmRpcMap } from '../src/support.ts';
 import { makeNowISO } from '../src/utils.ts';
 import {
   BASE_FEE_LIMIT_WEI,
+  BASE_FEE_LOW_WEI,
   CURRENT_BASE_FEE_BLOCKS,
   checkGas,
   formatGwei,
@@ -88,6 +89,7 @@ import {
 } from '../src/wind-down-tool/gas-gate.ts';
 import {
   allowRunningFlows,
+  atExpectedGas,
   classifyPosition,
   DEFAULT_THRESHOLDS,
   DUST_OVERRIDE_THRESHOLDS,
@@ -1358,8 +1360,17 @@ const planPortfolio = async (
     }
     // Positions the exit phase leaves as dust, at the usual thresholds, would
     // never be exited: they don't hold the payout back. Dust depends on gas,
-    // so only on chains where gas is not spiking: otherwise a spike would
-    // make real holdings look like dust, and leave them behind.
+    // so it is judged at the low gas a wind-down can wait for (no more than
+    // the 30-day 25th percentile): a position worth exiting then holds the
+    // payout back until it is exited, and a spike can't make it look like
+    // dust.
+    const expectedGasChains = Object.fromEntries(
+      Object.entries(chains).flatMap(([c, conditions]) => {
+        const usualWei = BASE_FEE_LOW_WEI[c as EvmChain];
+        return usualWei ? [[c, atExpectedGas(conditions, usualWei)]] : [];
+      }),
+    );
+    // Reward tokens: only on chains where gas is not spiking.
     const calmChains = Object.fromEntries(
       Object.entries(chains).filter(([_c, c]) => c.gas.ok),
     );
@@ -1369,7 +1380,7 @@ const planPortfolio = async (
         status,
         balances,
         markets,
-        chains: calmChains,
+        chains: expectedGasChains,
         usdcTokenIds,
         payoutChain,
         shareHoldings,

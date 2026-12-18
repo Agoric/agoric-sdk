@@ -40,6 +40,21 @@ export const BASE_FEE_P50_WEI: Readonly<Record<EvmChain, bigint>> = harden({
   Base: 5_000_000n,
 });
 
+/**
+ * The low base fee a wind-down can wait for: the 30-day 25th percentile.
+ * Ethereum's is from `eth_feeHistory` over 122,880 blocks (120 runs of 1024)
+ * in the 30 days to 2026-12-18 (p50 0.1315 gwei, close to the table above);
+ * on the other chains the base fee sits at its floor, which is also the p50.
+ * Ethereum's base fee is usually about this low from 21:00 to 13:00 UTC.
+ */
+export const BASE_FEE_LOW_WEI: Readonly<Record<EvmChain, bigint>> = harden({
+  Ethereum: 69_600_000n,
+  Avalanche: 7_500_000_000n,
+  Arbitrum: 20_020_000n,
+  Optimism: 10_000n,
+  Base: 5_000_000n,
+});
+
 /** The limit, as a fraction of the 30-day median: 150%. */
 export const LIMIT_OVER_MEDIAN = harden({ numerator: 3n, denominator: 2n });
 
