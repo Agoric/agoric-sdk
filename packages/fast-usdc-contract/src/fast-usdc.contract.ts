@@ -1,4 +1,8 @@
-import { AssetKind, type Amount } from '@agoric/ertp';
+/**
+ * @file Run FastUSDC advances and settlement with a persistent withdrawal-only pool mode.
+ * @see {@link start}
+ */
+import { AmountMath, AssetKind, type Amount } from '@agoric/ertp';
 import {
   CosmosChainInfoShapeV1,
   FastUSDCTermsShape,
@@ -27,6 +31,7 @@ import type { IBCConnectionInfo } from '@agoric/network/ibc';
 import type { HostForGuest } from '@agoric/orchestration/src/facade.js';
 import { makeZoeTools } from '@agoric/orchestration/src/utils/zoe-tools.js';
 import { provideSingleton } from '@agoric/zoe/src/contractSupport/durability.js';
+import { fromOnly } from '@agoric/zoe/src/contractSupport/index.js';
 import { prepareRecorderKitMakers } from '@agoric/zoe/src/contractSupport/recorder.js';
 import { Fail, quote } from '@endo/errors';
 import { E } from '@endo/far';
@@ -45,7 +50,7 @@ import type {
   StorageNode,
 } from '@agoric/internal/src/lib-chainStorage.js';
 import { type EMarshaller } from '@agoric/internal/src/marshal/wrap-marshaller.js';
-import type { ContractMeta, Invitation, ZCF } from '@agoric/zoe';
+import type { ContractMeta, Invitation, ZCF, ZCFSeat } from '@agoric/zoe';
 import type { Zone } from '@agoric/zone';
 import { prepareAdvancer } from './exos/advancer.ts';
 import { prepareLiquidityPoolKit } from './exos/liquidity-pool.ts';
@@ -68,19 +73,27 @@ const FEE_NODE = 'feeConfig';
 const ADDRESSES_BAGGAGE_KEY = 'addresses';
 /** expected value: `OrchestrationAccount<{chainId: 'noble-1}>` Remotable */
 const NOBLE_ICA_BAGGAGE_KEY = 'nobleICA';
+const WITHDRAWAL_ONLY_BAGGAGE_KEY = 'liquidityPoolWithdrawalOnly';
+const SETTLEMENT_REPAYMENT_BAGGAGE_KEY = 'settlementPrincipalRepayment';
 
+// ContractMeta types field records, while Zoe also accepts composed patterns.
+/** Validate Zoe terms and private arguments, including the optional shutdown flag. */
 export const meta = {
   customTermsShape: FastUSDCTermsShape,
-  privateArgsShape: {
-    // @ts-expect-error TypedPattern not recognized as record
-    ...OrchestrationPowersShape,
-    assetInfo: M.arrayOf([DenomShape, DenomDetailShape]),
-    chainInfo: M.recordOf(M.string(), CosmosChainInfoShapeV1),
-    feeConfig: FeeConfigShape,
-    marshaller: M.remotable(),
-    poolMetricsNode: M.remotable(),
-  },
-} as ContractMeta<typeof start>;
+  privateArgsShape: M.splitRecord(
+    {
+      // @ts-expect-error TypedPattern not recognized as record
+      ...OrchestrationPowersShape,
+      assetInfo: M.arrayOf([DenomShape, DenomDetailShape]),
+      chainInfo: M.recordOf(M.string(), CosmosChainInfoShapeV1),
+      feeConfig: FeeConfigShape,
+      marshaller: M.remotable(),
+      poolMetricsNode: M.remotable(),
+    },
+    { withdrawalOnly: M.boolean() },
+    {},
+  ),
+} as unknown as ContractMeta<typeof start>;
 harden(meta);
 
 const publishFeeConfig = (
@@ -101,6 +114,17 @@ const publishAddresses = (
   return E(contractNode).setValue(JSON.stringify(addresses));
 };
 
+/**
+ * Prepare or revive the FastUSDC pool, oracle feed, advancer, and settler.
+ * `withdrawalOnly: true` permanently latches the pool's deposit/borrow gate in
+ * baggage; omitting it on a later upgrade does not reopen the pool. Existing
+ * advances can still repay and LPs can still withdraw.
+ *
+ * The creator facet holds operational controls; the public facet exposes LP
+ * invitations and published information. Zoe invokes the orchestration wrapper
+ * {@link start}, which supplies this implementation's zone and tools.
+ * @see {@link https://docs.agoric.com/guides/zoe/contract-upgrade | Zoe durable baggage and upgrade constraints}
+ */
 export const contract = async (
   zcf: ZCF<FastUsdcTerms>,
   privateArgs: OrchestrationPowers & {
@@ -110,6 +134,7 @@ export const contract = async (
     marshaller: Remote<Marshaller>;
     storageNode: Remote<StorageNode>;
     poolMetricsNode: Remote<StorageNode>;
+    withdrawalOnly?: boolean;
   },
   zone: Zone,
   tools: OrchestrationTools,
@@ -138,6 +163,15 @@ export const contract = async (
   const { USDC } = terms.brands;
   const { withdrawToSeat } = tools.zoeTools;
   const { baggage, chainHub, orchestrateAll, vowTools } = tools;
+  // Latch the mode before startup's first await. Later upgrades cannot reopen
+  // the pool by omitting or clearing the private argument.
+  if (privateArgs.withdrawalOnly && !baggage.has(WITHDRAWAL_ONLY_BAGGAGE_KEY)) {
+    baggage.init(WITHDRAWAL_ONLY_BAGGAGE_KEY, true);
+  }
+  const isWithdrawalOnly = () => baggage.has(WITHDRAWAL_ONLY_BAGGAGE_KEY);
+  const assertPoolOpen = () => {
+    !isWithdrawalOnly() || Fail`liquidity pool is withdrawal-only`;
+  };
 
   /**
    * aka `IntermediateRecipientAccount`. A contract-controlled ICA on Noble that can send `MsgDepositForBurn`.
@@ -255,10 +289,105 @@ export const contract = async (
     zone,
     zcf,
     terms.brands.USDC,
-    { makeRecorderKit },
+    { makeRecorderKit, assertPoolOpen },
   );
 
   const creatorFacet = zone.exo('Fast USDC Creator', undefined, {
+    /** Report whether the persistent pool deposit/borrow gate has been closed. */
+    isWithdrawalOnly(): boolean {
+      return isWithdrawalOnly();
+    },
+    /**
+     * While withdrawal-only, repay the specified principal from the pool bank
+     * account and draw the remaining encumbrance from settlement. Both credits
+     * go to the LP pool without issuing shares or charging fees.
+     * Inspect the retained repayment state if a withdrawal or credit fails.
+     * @see {@link https://docs.agoric.com/reference/zoe-api/zoe-contract-facet | Zoe seat allocations and atomic transfers}
+     */
+    async repayAdvancesForWindDown(
+      poolBankPrincipal: bigint,
+    ): Promise<Amount<'nat'>> {
+      isWithdrawalOnly() ||
+        Fail`FastUSDC must be withdrawal-only before settlement repayment`;
+      !baggage.has(SETTLEMENT_REPAYMENT_BAGGAGE_KEY) ||
+        Fail`settlement repayment pending; inspect retained recovery state`;
+      const sweep = AmountMath.make(USDC, poolBankPrincipal);
+      const outstanding = poolKit.external.getEncumberedBalance();
+      AmountMath.isGTE(outstanding, sweep) ||
+        Fail`pool bank repayment exceeds outstanding principal`;
+      if (AmountMath.isEmpty(outstanding)) return outstanding;
+      const { zcfSeat } = zcf.makeEmptySeatKit();
+      baggage.init(
+        SETTLEMENT_REPAYMENT_BAGGAGE_KEY,
+        harden({ principal: outstanding, seat: zcfSeat }),
+      );
+      const empty = AmountMath.makeEmpty(USDC);
+      const repayFrom = async (
+        account: typeof settlementAccount,
+        principal: Amount<'nat'>,
+      ) => {
+        if (AmountMath.isEmpty(principal)) return;
+        const { value: address } = await E(account).getAddress();
+        baggage.set(
+          SETTLEMENT_REPAYMENT_BAGGAGE_KEY,
+          harden({ principal, seat: zcfSeat, address }),
+        );
+        trace('Withdrawing LP principal', { address, principal });
+        try {
+          await vowTools.when(
+            withdrawToSeat(
+              // @ts-expect-error LocalAccountMethods vs OrchestrationAccount
+              account,
+              zcfSeat,
+              harden({ USDC: principal }),
+            ),
+          );
+          trace('Withdrew LP principal', { address, principal });
+          poolKit.repayer.repay(
+            fromOnly(zcfSeat, { USDC: principal }),
+            harden({
+              Principal: principal,
+              PoolFee: empty,
+              ContractFee: empty,
+              RelayFee: empty,
+            }),
+          );
+          trace('Credited LP principal', { address, principal });
+        } catch (error) {
+          trace('LP principal repayment failed', {
+            address,
+            principal,
+            allocation: zcfSeat.getCurrentAllocation(),
+            error,
+          });
+          throw error;
+        }
+      };
+      await repayFrom(poolAccount, sweep);
+      const remaining = poolKit.external.getEncumberedBalance();
+      await repayFrom(settlementAccount, remaining);
+      zcfSeat.exit();
+      baggage.delete(SETTLEMENT_REPAYMENT_BAGGAGE_KEY);
+      return AmountMath.add(sweep, remaining);
+    },
+    /** Report retained principal and seat allocation after an incomplete repayment. */
+    getSettlementRepaymentState() {
+      if (!baggage.has(SETTLEMENT_REPAYMENT_BAGGAGE_KEY)) return undefined;
+      const {
+        principal,
+        seat,
+        address,
+      }: {
+        principal: Amount<'nat'>;
+        seat: ZCFSeat;
+        address?: Bech32Address;
+      } = baggage.get(SETTLEMENT_REPAYMENT_BAGGAGE_KEY);
+      return harden({
+        principal,
+        address,
+        allocation: seat.getCurrentAllocation(),
+      });
+    },
     async makeOperatorInvitation(
       operatorId: string,
     ): Promise<Invitation<OperatorOfferResult>> {
@@ -481,9 +610,16 @@ export const contract = async (
 };
 harden(contract);
 
+/**
+ * Zoe contract entry point. Supply USDC as the issuer and the orchestration
+ * private arguments validated by {@link meta}; {@link contract} prepares the
+ * pool and returns its public and creator facets on start or upgrade.
+ * @see {@link https://docs.agoric.com/reference/zoe-api/zoe | Zoe contract startup API}
+ */
 export const start = withOrchestration(contract, {
   chainInfoValueShape: CosmosChainInfoShapeV1,
 });
 harden(start);
 
+/** Start-function type used by deployment code and typed Zoe clients. */
 export type FastUsdcSF = typeof start;

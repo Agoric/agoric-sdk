@@ -1,3 +1,4 @@
+/** @file Exercise FastUSDC deployment, upgrades, and wallet interactions in a local kernel. */
 import { test as anyTest } from '@agoric/zoe/tools/prepare-test-env-ava.js';
 import type { TestFn } from 'ava';
 
@@ -1221,3 +1222,83 @@ test.serial('update fee config', async t => {
   };
   await documentStorageSchema(t, storage, doc);
 });
+
+test.serial(
+  'settle OpCo uses the live contract and localchain bank query',
+  async t => {
+    const { buildProposal, evalProposal, bridgeUtils, readPublished } =
+      t.context;
+    const { settlementAccount } = readPublished('fastUsdc');
+    const since = bridgeUtils.getOutboundMessages(BridgeId.VLOCALCHAIN).length;
+    const opcoAddress = 'agoric19uscwxdac6cf6z7d5e26e0jm0lgwstc47cpll8';
+    await evalProposal(
+      buildProposal('@aglocal/fast-usdc-deploy/src/settle-opco.build.js', [
+        '--opco-address',
+        opcoAddress,
+        '--pool-bank-principal-uusdc',
+        '0',
+      ]),
+    );
+    const messages = bridgeUtils
+      .getOutboundMessages(BridgeId.VLOCALCHAIN)
+      .slice(since);
+    const queries = messages.filter(m => m.type === 'VLOCALCHAIN_QUERY_MANY');
+    t.like(queries, [
+      {
+        messages: [
+          {
+            '@type': '/cosmos.bank.v1beta1.QueryBalanceRequest',
+            address: settlementAccount,
+          },
+        ],
+      },
+    ]);
+    const { denom } = queries[0].messages[0];
+    // The bridge fixture returns 10 units for any queried bank denom.
+    const sends = messages.filter(m => m.type === 'VLOCALCHAIN_EXECUTE_TX');
+    t.like(sends, [
+      {
+        messages: [
+          {
+            '@type': '/cosmos.bank.v1beta1.MsgSend',
+            fromAddress: settlementAccount,
+            toAddress: opcoAddress,
+            amount: [{ denom, amount: '10' }],
+          },
+        ],
+      },
+    ]);
+  },
+);
+
+test.serial(
+  'withdrawal-only upgrade remains closed across later upgrades',
+  async t => {
+    const {
+      buildProposal,
+      evalProposal,
+      runUtils: { EV },
+    } = t.context;
+    const kit = await EV.vat('bootstrap').consumeItem('fastUsdcKit');
+    const materials = await buildProposal(
+      '@aglocal/fast-usdc-deploy/src/fast-usdc-withdrawal-only.build.js',
+    );
+    await evalProposal(materials);
+    t.true(await EV(kit.creatorFacet).isWithdrawalOnly());
+    await t.throwsAsync(EV(kit.publicFacet).makeDepositInvitation(), {
+      message: /liquidity pool is withdrawal-only/,
+    });
+    t.truthy(await EV(kit.publicFacet).makeWithdrawInvitation());
+
+    // The builder installs contract code before its core-eval module. Upgrade it
+    // again with the pre-shutdown private args, which omit withdrawalOnly.
+    const [contractBundle] = materials.bundles;
+    assert('endoZipBase64Sha512' in contractBundle);
+    const bundleID = `b1-${contractBundle.endoZipBase64Sha512}` as const;
+    await EV(kit.adminFacet).upgradeContract(bundleID, kit.privateArgs);
+    t.true(await EV(kit.creatorFacet).isWithdrawalOnly());
+    await t.throwsAsync(EV(kit.publicFacet).makeDepositInvitation(), {
+      message: /liquidity pool is withdrawal-only/,
+    });
+  },
+);

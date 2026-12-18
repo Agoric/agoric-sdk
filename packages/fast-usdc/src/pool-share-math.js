@@ -1,3 +1,4 @@
+/** @file Calculate FastUSDC pool shares, withdrawals, borrowing, and repayment invariants. */
 import { AmountMath } from '@agoric/ertp/src/amountMath.js';
 import {
   divideBy,
@@ -125,6 +126,10 @@ export const checkPoolBalance = (poolAlloc, shareWorth, encumberedBalance) => {
 
 /**
  * Compute payout from a withdraw proposal, along with updated shareWorth
+ * without mutating pool state. Value all given shares, require that the full
+ * payout (not just the requested minimum) fits available cash, and preserve
+ * the virtual seed. Outstanding advances count toward share worth, but cannot
+ * fund a withdrawal until repaid.
  *
  * @param {ShareWorth} shareWorth
  * @param {USDCProposalShapes['withdraw']} proposal
@@ -151,10 +156,10 @@ export const withdrawCalc = (
   isGTE(payout, want.USDC) ||
     Fail`cannot withdraw ${q(want.USDC)}; ${q(give.PoolShare)} only worth ${q(payout)}`;
   const { denominator: sharesOutstanding, numerator: poolBalance } = shareWorth;
-  !isGTE(want.USDC, poolBalance) ||
-    Fail`cannot withdraw ${q(want.USDC)}; only ${q(poolBalance)} in pool`;
-  isGTE(unencumberedBalance, want.USDC) ||
-    Fail`cannot withdraw ${q(want.USDC)}; ${q(encumberedBalance)} is in use; stand by for pool to return to ${q(poolBalance)}`;
+  !isGTE(payout, poolBalance) ||
+    Fail`cannot withdraw ${q(payout)}; only ${q(poolBalance)} in pool`;
+  isGTE(unencumberedBalance, payout) ||
+    Fail`cannot withdraw ${q(payout)}; ${q(encumberedBalance)} is in use; stand by for pool to return to ${q(poolBalance)}`;
   const balancePost = subtract(poolBalance, payout);
   // giving more shares than are outstanding is impossible,
   // so it's not worth a custom diagnostic. subtract will fail
@@ -165,6 +170,8 @@ export const withdrawCalc = (
 };
 
 /**
+ * Add earned pool fees to total share value without issuing additional shares.
+ *
  * @param {ShareWorth} shareWorth
  * @param {Amount<'nat'>} fees
  */
@@ -174,6 +181,8 @@ export const withFees = (shareWorth, fees) => {
 };
 
 /**
+ * Check that a proposed loan leaves cash in the pool, then return the updated
+ * encumbrance and total-borrow statistics. Moving assets is the caller's job.
  *
  * @param {Amount<'nat'>} requested
  * @param {Amount<'nat'>} poolSeatAllocation
@@ -201,6 +210,10 @@ export const borrowCalc = (
 };
 
 /**
+ * Allocate repayment principal against outstanding advances and pool fees to
+ * share worth, returning updated accounting without moving assets. Contract
+ * and relay fees are tracked separately from the pool's value.
+ *
  * @param {ShareWorth} shareWorth
  * @param {RepayAmountKWR} split
  * @param {Amount<'nat'>} encumberedBalance aka 'outstanding borrows'
