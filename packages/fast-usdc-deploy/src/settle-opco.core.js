@@ -15,11 +15,9 @@ import { E } from '@endo/far';
  * @import {ManifestBundleRef} from '@agoric/deploy-script-support/src/externalTypes.js';
  * @import {ERef} from '@agoric/vow';
  * @import {BundleID} from '@agoric/swingset-vat';
- * @typedef {{poolBankPrincipalUusdc: string, opcoCapUusdc: string}} SettlementAmounts
+ * @import {Bech32Address} from '@agoric/orchestration';
+ * @typedef {{poolBankPrincipalUusdc: string, opcoAddress: Bech32Address, opcoCapUusdc: string}} SettlementTerms
  */
-
-/** Reimbursement address supplied for the historical replacement payments. */
-export const OPCO_ADDRESS = 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h';
 
 const trace = makeTracer('FUSD-OpCo', true);
 
@@ -30,11 +28,18 @@ const trace = makeTracer('FUSD-OpCo', true);
  * @see {@link https://docs.cosmos.network/main/build/modules/bank | Cosmos bank module}
  *
  * @param {{consume: Pick<(BootstrapPowers & FastUSDCCorePowers)['consume'], 'fastUsdcKit' | 'zoe' | 'localchain'>}} powers
- * @param {{options: {fastUsdcCode: {bundleID: BundleID}} & SettlementAmounts}} config
+ * @param {{options: {fastUsdcCode: {bundleID: BundleID}} & SettlementTerms}} config
  */
 export const settleOpCo = async (
   { consume: { fastUsdcKit, zoe, localchain } },
-  { options: { fastUsdcCode, poolBankPrincipalUusdc, opcoCapUusdc } },
+  {
+    options: {
+      fastUsdcCode,
+      poolBankPrincipalUusdc,
+      opcoAddress,
+      opcoCapUusdc,
+    },
+  },
 ) => {
   assert(fastUsdcCode?.bundleID, 'missing Fast USDC bundle ID');
   const naturalText = /^(0|[1-9][0-9]*)$/;
@@ -79,7 +84,7 @@ export const settleOpCo = async (
   );
   trace('settlement disposition', {
     settlementAccount,
-    destination: OPCO_ADDRESS,
+    destination: opcoAddress,
     denom: usdcDenom,
     available,
     amount: amount.value,
@@ -90,7 +95,7 @@ export const settleOpCo = async (
   }
   try {
     const balances = await E(creatorFacet).sendFromSettlementAccount(
-      OPCO_ADDRESS,
+      opcoAddress,
       amount,
     );
     trace('settlement disposition complete', balances);
@@ -112,16 +117,17 @@ const permit = harden({
 
 /**
  * @param {unknown} _utils
- * @param {{installKeys: {fastUsdc: ERef<ManifestBundleRef>}} & SettlementAmounts} config
+ * @param {{installKeys: {fastUsdc: ERef<ManifestBundleRef>}} & SettlementTerms} config
  */
 export const getManifestForSettleOpCo = (
   _utils,
-  { installKeys, poolBankPrincipalUusdc, opcoCapUusdc },
+  { installKeys, poolBankPrincipalUusdc, opcoAddress, opcoCapUusdc },
 ) => ({
   manifest: { [settleOpCo.name]: permit },
   options: {
     fastUsdcCode: installKeys.fastUsdc,
     poolBankPrincipalUusdc,
+    opcoAddress,
     opcoCapUusdc,
   },
 });

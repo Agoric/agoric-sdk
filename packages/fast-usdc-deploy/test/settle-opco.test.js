@@ -12,7 +12,6 @@ import {
 } from '../src/wind-down.core.js';
 import {
   getManifestForSettleOpCo,
-  OPCO_ADDRESS,
   settleOpCo,
 } from '../src/settle-opco.core.js';
 
@@ -21,6 +20,7 @@ const config = harden(
     options: {
       fastUsdcCode: { bundleID: 'b1-test' },
       poolBankPrincipalUusdc: '99850',
+      opcoAddress: 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h',
       opcoCapUusdc: '12335103624',
     },
   }),
@@ -142,7 +142,7 @@ test('repays advance principal before paying only the settlement remainder to Op
   ]);
   t.deepEqual(ctx.sends, [
     {
-      recipient: OPCO_ADDRESS,
+      recipient: config.options.opcoAddress,
       amount: { brand: ctx.brand, value: 12_335_103_624n },
     },
   ]);
@@ -253,25 +253,23 @@ test('combined builder embeds the list and preserves the promise-space authority
       minimum: '100',
     }),
   ];
-  const proposal = await windDownProposalBuilder(powers, refunds);
+  const opcoAddress = 'agoric19uscwxdac6cf6z7d5e26e0jm0lgwstc47cpll8';
+  const proposal = await windDownProposalBuilder(powers, refunds, opcoAddress);
   t.deepEqual(proposal.getManifestCall, [
     'getManifestForWindDown',
     {
       installKeys: { fastUsdc: ref },
       refunds,
       poolBankPrincipalUusdc: '99850',
+      opcoAddress,
       opcoCapUusdc: '12335103624',
     },
   ]);
   const { manifest, options } = getManifestForWindDown(
     {},
-    {
-      installKeys: { fastUsdc: ref },
-      refunds,
-      poolBankPrincipalUusdc: '99850',
-      opcoCapUusdc: '12335103624',
-    },
+    proposal.getManifestCall[1],
   );
+  t.is(options.opcoAddress, opcoAddress);
   t.deepEqual(options.refunds, refunds);
   t.deepEqual(manifest.refundLiquidity, {
     consume: { fastUsdcLiquidityRedemption: true },
@@ -351,7 +349,6 @@ test('query failure prevents sending; send failure reaches governance evaluation
 });
 
 test('builder pins the upgrade bundle and requests only its bootstrap powers', async t => {
-  t.is(OPCO_ADDRESS, 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h');
   const installed = [];
   const ref = harden({ bundleID: 'b1-contract' });
   const powers = /** @type {Parameters<typeof proposalBuilder>[0]} */ (
@@ -370,6 +367,7 @@ test('builder pins the upgrade bundle and requests only its bootstrap powers', a
       {
         installKeys: { fastUsdc: ref },
         poolBankPrincipalUusdc: '99850',
+        opcoAddress: 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h',
         opcoCapUusdc: '12335103624',
       },
     ],
@@ -381,6 +379,7 @@ test('builder pins the upgrade bundle and requests only its bootstrap powers', a
     getManifestForSettleOpCo(undefined, {
       installKeys: { fastUsdc: ref },
       poolBankPrincipalUusdc: '99850',
+      opcoAddress: 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h',
       opcoCapUusdc: '12335103624',
     }),
     {
@@ -396,6 +395,7 @@ test('builder pins the upgrade bundle and requests only its bootstrap powers', a
       options: {
         fastUsdcCode: ref,
         poolBankPrincipalUusdc: '99850',
+        opcoAddress: 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h',
         opcoCapUusdc: '12335103624',
       },
     },

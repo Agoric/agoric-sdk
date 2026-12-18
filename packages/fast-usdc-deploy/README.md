@@ -22,6 +22,10 @@ From the SDK root, generate the draft holder list and build the proposal:
 agoric run packages/fast-usdc-deploy/src/wind-down.build.js --refunds refunds.json
 ```
 
+Both settlement and wind-down builders accept `--opco-address <address>`. The
+default in the [settlement builder](src/settle-opco.build.js) is `agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h`. The generated CoreEval
+pins the selected recipient alongside the payout cap.
+
 Review `refunds.json` alongside its source report, `refunds.json.snapshot.json`.
 
 | For | Read |

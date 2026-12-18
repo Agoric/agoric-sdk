@@ -61,7 +61,7 @@ sequenceDiagram
     Submitter->>Submitter: opcoCapUusdc = "12335103624"
     Submitter->>Submitter: opcoAddress = 'agoric1opco'
     Submitter->>Submitter: bundleID = FastUSDC contract bundle ID pinned by the builder
-    Submitter->>Submitter: coreEval = {js_code, json_permits}<br/>pins bundleID, poolBankPrincipalUusdc, opcoCapUusdc,<br/>fixes opcoAddress
+    Submitter->>Submitter: coreEval = {js_code, json_permits}<br/>pins bundleID, poolBankPrincipalUusdc, opcoCapUusdc,<br/>and opcoAddress
     Submitter->>Submitter: description = upgrade and bundleID, OpCo recipient and cap,<br/>accounting summary and ledger link
     Submitter->>Gov: submitProposal({description, evals: [coreEval]})
     Gov-->>Submitter: proposalId
