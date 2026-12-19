@@ -97,8 +97,13 @@ const TIMEOUT_BLOCKS = 30n;
 
 const usage = `Usage: ./scripts/wind-down-credit.ts <command> [options]
 
-  report [--json]                      what is owed, to whom (read-only)
-  next [--portfolio <id>]              write a submission of the ready credits
+  report [--json] [--owner <portfolioN=agoric1…>...]
+                                       what is owed, to whom (read-only)
+  next [--portfolio <id>] [--owner <portfolioN=agoric1…>...]
+                                       write a submission of the ready credits;
+                                       --owner names the owner of a
+                                       portfolio YDS has none for (still
+                                       confirmed by its smart wallet)
   submit <file> --confirm <digest> [--dry-run]
                                        send them, one bank send per credit
   status                               settle a credit of unknown outcome`;
@@ -170,6 +175,8 @@ type CreditSubmission = {
   from: string;
   denom: string;
   credits: CreditPlan[];
+  /** Owners given where YDS has none; submit plans with them too. */
+  ownerHints?: OwnerHints;
 };
 const digestOfCredit = (s: CreditSubmission) =>
   createHash('sha256').update(stringifyCanonical(s)).digest('hex').slice(0, 16);
@@ -310,10 +317,20 @@ const getPriorCredits = async (
 };
 
 /**
- * The owner YDS reports, confirmed by its smart wallet: its offers published
- * the portfolio.
+ * Owners to use where YDS has none (`--owner portfolio20=agoric1…`), e.g.
+ * found from the wallet offer that opened the portfolio. Each is still
+ * confirmed by its smart wallet, like an owner YDS reports.
  */
-const checkOwner = async (key: PortfolioKey): Promise<OwnerCheck> => {
+type OwnerHints = Partial<Record<PortfolioKey, string>>;
+
+/**
+ * The owner YDS reports, or else the hint given for the portfolio, confirmed
+ * by its smart wallet: its offers published the portfolio.
+ */
+const checkOwner = async (
+  key: PortfolioKey,
+  hint?: string,
+): Promise<OwnerCheck> => {
   let address: string | undefined;
   try {
     const resp = await fetch(`${ydsUrl}/portfolios/${key}`);
@@ -323,6 +340,16 @@ const checkOwner = async (key: PortfolioKey): Promise<OwnerCheck> => {
     } = (await resp.json()) as { data: { walletAddress?: string } });
   } catch (err) {
     return { confirmed: false, reason: `YDS owner lookup: ${err.message}` };
+  }
+  if (hint) {
+    if (address && address !== hint) {
+      return {
+        address,
+        confirmed: false,
+        reason: `YDS reports owner ${address}, not the given ${hint}`,
+      };
+    }
+    address = hint;
   }
   if (!address || !/^agoric1[02-9ac-hj-np-z]{38,}$/.test(address)) {
     return {
@@ -389,6 +416,7 @@ const settlePending = async (
 
 const plan = async (
   client: StargateClient,
+  ownerHints: OwnerHints,
   only?: PortfolioKey,
 ): Promise<{ denom: string; ubld: bigint; result: CreditPhasePlan }> => {
   const denom = getCreditDenom();
@@ -417,7 +445,9 @@ const plan = async (
     ),
   ];
   const owners: Record<string, OwnerCheck> = {};
-  for (const key of owedKeys) owners[key] = await checkOwner(key);
+  for (const key of owedKeys) {
+    owners[key] = await checkOwner(key, ownerHints[key]);
+  }
   const result = planCredits({
     contract,
     payouts: relevant,
@@ -455,9 +485,9 @@ const show = (
 
 // ----- commands -----
 
-const cmdReport = async (json: boolean) => {
+const cmdReport = async (json: boolean, ownerHints: OwnerHints) => {
   const client = await StargateClient.connect(rpcAddr);
-  const { denom, ubld, result } = await plan(client);
+  const { denom, ubld, result } = await plan(client, ownerHints);
   if (json) {
     console.log(
       stringifyCanonical({ from: fromAddress, denom, ubld, ...result }, 2),
@@ -471,7 +501,7 @@ const cmdReport = async (json: boolean) => {
   return result.credits.length ? EXIT.ok : EXIT.done;
 };
 
-const cmdNext = async (only?: PortfolioKey) => {
+const cmdNext = async (ownerHints: OwnerHints, only?: PortfolioKey) => {
   const client = await StargateClient.connect(rpcAddr);
   const state = readState();
   if (await settlePending(client, state)) {
@@ -480,7 +510,7 @@ const cmdNext = async (only?: PortfolioKey) => {
     );
     return EXIT.waiting;
   }
-  const { denom, ubld, result } = await plan(client, only);
+  const { denom, ubld, result } = await plan(client, ownerHints, only);
   show(result, ubld);
   const credits = result.credits.filter(c => c.ready);
   if (!credits.length) {
@@ -499,6 +529,7 @@ const cmdNext = async (only?: PortfolioKey) => {
     from: fromAddress,
     denom,
     credits,
+    ...(Object.keys(ownerHints).length && { ownerHints }),
   };
   const digest = digestOfCredit(submission);
   const dir = join(stateDir, 'submissions');
@@ -544,7 +575,10 @@ const cmdSubmit = async (file: string, confirm: string, dryRun: boolean) => {
     );
     return EXIT.waiting;
   }
-  const { denom, ubld, result } = await plan(readClient);
+  const { denom, ubld, result } = await plan(
+    readClient,
+    submission.ownerHints ?? {},
+  );
   if (denom !== submission.denom) {
     console.log(`Refused: the denom is now ${denom}.`);
     return EXIT.refused;
@@ -693,12 +727,23 @@ const { positionals, values } = parseArgs({
   allowPositionals: true,
   options: {
     portfolio: { type: 'string' },
+    owner: { type: 'string', multiple: true },
     confirm: { type: 'string' },
     'dry-run': { type: 'boolean' },
     json: { type: 'boolean' },
   },
 });
 const [command, ...rest] = positionals;
+/** `--owner portfolio20=agoric1…`, repeatable. */
+const ownerHints: OwnerHints = {};
+for (const spec of values.owner ?? []) {
+  const m = /^(?:portfolio)?(\d+)=(agoric1[02-9ac-hj-np-z]{38,})$/.exec(spec);
+  if (!m) {
+    console.error(`--owner must be portfolio<id>=agoric1…, not ${spec}`);
+    process.exit(EXIT.error);
+  }
+  ownerHints[`portfolio${m[1]}` as PortfolioKey] = m[2];
+}
 const portfolio = values.portfolio
   ? (`portfolio${values.portfolio.replace(/^portfolio/, '')}` as PortfolioKey)
   : undefined;
@@ -706,10 +751,10 @@ try {
   let code: number;
   switch (command) {
     case 'report':
-      code = await cmdReport(!!values.json);
+      code = await cmdReport(!!values.json, ownerHints);
       break;
     case 'next':
-      code = await cmdNext(portfolio);
+      code = await cmdNext(ownerHints, portfolio);
       break;
     case 'submit':
       if (!rest[0] || !values.confirm) {
