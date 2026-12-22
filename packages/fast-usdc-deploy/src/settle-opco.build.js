@@ -12,7 +12,7 @@ import { getManifestForSettleOpCo } from './settle-opco.core.js';
  */
 
 /** Reimbursement address for the historical replacement payments. */
-const DEFAULT_OPCO_ADDRESS = 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h';
+const DEFAULT_OPCO_ADDRESS = 'agoric1sqpfvrx609q2kr236zfngde48dx8zmyl35ph5w';
 
 /**
  * @param {Pick<Parameters<CoreEvalBuilder>[0], 'install' | 'publishRef'>} powers

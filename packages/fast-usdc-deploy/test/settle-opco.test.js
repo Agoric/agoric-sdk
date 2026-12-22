@@ -20,7 +20,7 @@ const config = harden(
     options: {
       fastUsdcCode: { bundleID: 'b1-test' },
       poolBankPrincipalUusdc: '99850',
-      opcoAddress: 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h',
+      opcoAddress: 'agoric1sqpfvrx609q2kr236zfngde48dx8zmyl35ph5w',
       opcoCapUusdc: '12335103624',
     },
   }),
@@ -305,7 +305,7 @@ test('caps the OpCo payment at the governance-approved amount', async t => {
   ]);
   t.deepEqual(ctx.sends, [
     {
-      recipient: 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h',
+      recipient: 'agoric1sqpfvrx609q2kr236zfngde48dx8zmyl35ph5w',
       amount: { brand: ctx.brand, value: 12_335_103_624n },
     },
   ]);
@@ -367,7 +367,7 @@ test('builder pins the upgrade bundle and requests only its bootstrap powers', a
       {
         installKeys: { fastUsdc: ref },
         poolBankPrincipalUusdc: '99850',
-        opcoAddress: 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h',
+        opcoAddress: 'agoric1sqpfvrx609q2kr236zfngde48dx8zmyl35ph5w',
         opcoCapUusdc: '12335103624',
       },
     ],
@@ -379,7 +379,7 @@ test('builder pins the upgrade bundle and requests only its bootstrap powers', a
     getManifestForSettleOpCo(undefined, {
       installKeys: { fastUsdc: ref },
       poolBankPrincipalUusdc: '99850',
-      opcoAddress: 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h',
+      opcoAddress: 'agoric1sqpfvrx609q2kr236zfngde48dx8zmyl35ph5w',
       opcoCapUusdc: '12335103624',
     }),
     {
@@ -395,7 +395,7 @@ test('builder pins the upgrade bundle and requests only its bootstrap powers', a
       options: {
         fastUsdcCode: ref,
         poolBankPrincipalUusdc: '99850',
-        opcoAddress: 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h',
+        opcoAddress: 'agoric1sqpfvrx609q2kr236zfngde48dx8zmyl35ph5w',
         opcoCapUusdc: '12335103624',
       },
     },

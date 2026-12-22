@@ -23,7 +23,7 @@ agoric run packages/fast-usdc-deploy/src/wind-down.build.js --refunds refunds.js
 ```
 
 Both settlement and wind-down builders accept `--opco-address <address>`. The
-default in the [settlement builder](src/settle-opco.build.js) is `agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h`. The generated CoreEval
+default in the [settlement builder](src/settle-opco.build.js) is `agoric1sqpfvrx609q2kr236zfngde48dx8zmyl35ph5w`. The generated CoreEval
 pins the selected recipient alongside the payout cap.
 
 Review `refunds.json` alongside its source report, `refunds.json.snapshot.json`.

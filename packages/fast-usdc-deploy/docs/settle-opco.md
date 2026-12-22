@@ -1,6 +1,6 @@
 # Repay FastUSDC LP principal and cap the OpCo payment
 
-BLD stakers are asked to authorize **upgrading FastUSDC to withdrawal-only mode**, repaying outstanding LP principal first from **returned advances in the pool bank account** and then from **settlement**, and transferring **up to 12,335.103624 USDC** of the remaining settlement balance to `agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h`. Repayment credits the LP pool seat and clears encumbrance without minting shares or charging fees.
+BLD stakers are asked to authorize **upgrading FastUSDC to withdrawal-only mode**, repaying outstanding LP principal first from **returned advances in the pool bank account** and then from **settlement**, and transferring **up to 12,335.103624 USDC** of the remaining settlement balance to `agoric1sqpfvrx609q2kr236zfngde48dx8zmyl35ph5w`. Repayment credits the LP pool seat and clears encumbrance without minting shares or charging fees.
 
 The [combined wind-down builder](../src/wind-down.build.js) embeds the approved FastLP holder list in the same governance evaluation. The CoreEval waits for settlement disposition before publishing the redemption service and executing LP refunds.
 

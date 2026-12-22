@@ -20,7 +20,7 @@ export const fixture = harden(
     borrower: 'agoric14lnwwraccj6sd2u33vr9f2amszjdsa89w5738w',
     usdcDenom:
       'ibc/FE98AAD68F02F03565E9FA39A5E627946699B2B07115889ED812D8BA639576A9',
-    opco: 'agoric15qxmfufeyj4zm9zwnsczp72elxsjsvd0vm4q8h',
+    opco: 'agoric1sqpfvrx609q2kr236zfngde48dx8zmyl35ph5w',
     opcoCap: 12_335_103_624n,
   }),
 );
