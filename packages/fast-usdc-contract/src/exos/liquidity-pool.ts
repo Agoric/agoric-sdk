@@ -1,3 +1,7 @@
+/**
+ * @file Manage pool liquidity, share issuance/redemption, and repayment accounting.
+ * @see {@link prepareLiquidityPoolKit}
+ */
 import type { Amount, Brand } from '@agoric/ertp';
 import { AmountMath, AmountShape, RatioShape } from '@agoric/ertp';
 import type { USDCProposalShapes } from '@agoric/fast-usdc/src/pool-share-math.js';
@@ -40,6 +44,7 @@ import { M } from '@endo/patterns';
 
 const { add, isGTE, makeEmpty } = AmountMath;
 
+/** Durable pool-state layout, kept stable when adding withdrawal-only gating. */
 export const stateShape = harden({
   encumberedBalance: AmountShape,
   feeSeat: M.remotable(),
@@ -57,11 +62,17 @@ export const stateShape = harden({
 });
 
 /**
+ * Prepare the pool facets that mint/burn LP shares, lend USDC, and accept
+ * repayments. All facets share the persisted pool accounting. `assertPoolOpen`
+ * gates new deposits and borrows; withdrawals and repayments bypass that gate.
+ * @see {@link https://docs.agoric.com/reference/zoe-api/zoe-contract-facet | Zoe seat, mint, invitation, and allocation API}
+ *
  * @param {Zone} zone
  * @param {ZCF} zcf
  * @param {Brand<'nat'>} USDC
  * @param {{
  *   makeRecorderKit: MakeRecorderKit;
+ *   assertPoolOpen: () => void;
  * }} tools
  * @param tools.makeRecorderKit
  */
@@ -71,6 +82,7 @@ export const prepareLiquidityPoolKit = (
   USDC: Brand<'nat'>,
   tools: {
     makeRecorderKit: MakeRecorderKit;
+    assertPoolOpen: () => void;
   },
 ) => {
   return zone.exoClassKit(
@@ -92,6 +104,7 @@ export const prepareLiquidityPoolKit = (
         ).returns(),
       }),
       external: M.interface('external', {
+        getEncumberedBalance: M.call().returns(makeNatAmountShape(USDC, 0n)),
         publishPoolMetrics: M.call().returns(),
       }),
       depositHandler: M.interface('depositHandler', {
@@ -146,6 +159,7 @@ export const prepareLiquidityPoolKit = (
     {
       borrower: {
         borrow(toSeat: ZCFSeat, amount: Amount<'nat'>) {
+          tools.assertPoolOpen();
           const { encumberedBalance, poolSeat, poolStats } = this.state;
 
           // Validate amount is available in pool
@@ -222,6 +236,9 @@ export const prepareLiquidityPoolKit = (
         },
       },
       external: {
+        getEncumberedBalance(): Amount<'nat'> {
+          return this.state.encumberedBalance;
+        },
         publishPoolMetrics() {
           const { poolStats, shareWorth, encumberedBalance } = this.state;
           const { recorder } = this.state.poolMetricsRecorderKit;
@@ -238,6 +255,7 @@ export const prepareLiquidityPoolKit = (
 
       depositHandler: {
         handle(lp: ZCFSeat) {
+          tools.assertPoolOpen();
           const { shareWorth, shareMint, poolSeat, encumberedBalance } =
             this.state;
           const { external } = this.facets;
@@ -329,6 +347,7 @@ export const prepareLiquidityPoolKit = (
       },
       public: {
         makeDepositInvitation() {
+          tools.assertPoolOpen();
           return zcf.makeInvitation(
             this.facets.depositHandler,
             'Deposit',
@@ -379,6 +398,7 @@ export const prepareLiquidityPoolKit = (
 };
 harden(prepareLiquidityPoolKit);
 
+/** Facets of one pool, including the distinct borrower and repayer authorities. */
 export type LiquidityPoolKit = ReturnType<
   ReturnType<typeof prepareLiquidityPoolKit>
 >;

@@ -1,3 +1,4 @@
+/** @file Provide FastUSDC contract fixtures and simulated customers, LPs, and oracle operators. */
 import {
   decodeAddressHook,
   encodeAddressHook,
@@ -63,10 +64,12 @@ export interface TxWithRisk {
   isRisk: boolean;
 }
 
+/** Agoric-to-Noble connection used by the fixture's simulated IBC packets. */
 export const agToNoble = fetchedChainInfo.agoric.connections['noble-1'];
 
 const { add, isGTE, make, subtract, min } = AmountMath;
 
+/** Read the first invitation's public details through its Zoe issuer. */
 export const getInvitationProperties = async (
   zoe: ZoeService,
   invitation: Invitation,
@@ -76,7 +79,7 @@ export const getInvitationProperties = async (
   return amount.value[0];
 };
 
-// Spec for Mainnet. Other values are covered in unit tests of TransactionFeed.
+/** Mainnet-style oracle count; other quorum sizes are tested in TransactionFeed. */
 export const operatorQty = 3;
 
 const startContract = async (
@@ -84,6 +87,7 @@ const startContract = async (
     EReturn<typeof setupFastUsdcTest>,
     'brands' | 'commonPrivateArgs' | 'utils'
   >,
+  options: { withdrawalOnly?: boolean } = {},
 ) => {
   const {
     brands: { usdc },
@@ -103,7 +107,7 @@ const startContract = async (
     installation,
     { USDC: usdc.issuer },
     { usdcDenom: uusdcOnAgoric },
-    commonPrivateArgs,
+    { ...commonPrivateArgs, ...options },
   );
 
   const terms: FastUsdcTerms & StandardTerms = await E(zoe).getTerms(
@@ -137,11 +141,19 @@ const startContract = async (
     invitations: { operator: opInvs },
   };
 };
-export const makeTestContext = async (t: ExecutionContext) => {
+/**
+ * Start an isolated FastUSDC instance with simulated chains, bridge inspection,
+ * oracle invitations, and a helper that delivers minting deposits. `options`
+ * can start the fixture withdrawal-only; the fake vat-admin cannot upgrade it.
+ */
+export const makeTestContext = async (
+  t: ExecutionContext,
+  options: { withdrawalOnly?: boolean } = {},
+) => {
   const common = await setupFastUsdcTest(t);
   await E(common.mocks.ibcBridge).setAddressPrefix('noble');
 
-  const startKit = await startContract(common);
+  const startKit = await startContract(common, options);
 
   const { transferBridge } = common.mocks;
   const evm = makeEVM();
@@ -213,6 +225,7 @@ export const makeTestContext = async (t: ExecutionContext) => {
     addresses: { settlementAccount, poolAccount },
   };
 };
+/** Make a fixture-funding helper that creates an issuer purse with a given value. */
 export const purseOf =
   (issuer: Issuer, { pourPayment }) =>
   async (value: bigint) => {
@@ -223,6 +236,10 @@ export const purseOf =
     return purse;
   };
 
+/**
+ * Redeem an oracle invitation and expose a test operator that can watch mock
+ * source transactions, submit evidence, and report successes or failures.
+ */
 export const makeOracleOperator = async (
   opInv: Invitation<OperatorOfferResult>,
   txSubscriber: Subscriber<TxWithRisk>,
@@ -288,6 +305,10 @@ const scaleAmount = (frac: number, amount: Amount<'nat'>) => {
   return multiplyBy(amount, asRatio);
 };
 
+/**
+ * Wrap a funded USDC purse as a test LP that deposits into and withdraws from
+ * the actual pool through Zoe, checking share payouts and earned fees.
+ */
 export const makeLP = async (
   name: string,
   usdcPurse: ERef<Purse>,
@@ -364,6 +385,7 @@ export const makeLP = async (
   return me;
 };
 
+/** Create mock CCTP transactions with controllable nonces and an observation publisher. */
 export const makeEVM = (template = MockCctpTxEvidences.AGORIC_PLUS_OSMO()) => {
   let nonce = 0;
 
@@ -390,6 +412,11 @@ export const makeEVM = (template = MockCctpTxEvidences.AGORIC_PLUS_OSMO()) => {
   return harden({ cctp: { makeTx }, txPub });
 };
 
+/**
+ * Simulate a customer burning USDC for a chosen destination. Publish its source
+ * evidence and check the expected advance or fallback-forward bridge messages.
+ * This fixture does not perform real EVM burns or deliver assets on other chains.
+ */
 export const makeCustomer = (
   who: string,
   cctp: ReturnType<typeof makeEVM>['cctp'],

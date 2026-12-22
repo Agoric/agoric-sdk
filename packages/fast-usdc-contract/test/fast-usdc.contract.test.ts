@@ -1,5 +1,6 @@
+/** @file Exercise FastUSDC contract stories, pool accounting, and withdrawal-only behavior. */
 import { test as anyTest } from '@agoric/zoe/tools/prepare-test-env-ava.js';
-import type { TestFn } from 'ava';
+import type { ExecutionContext, TestFn } from 'ava';
 
 import { CodecHelper } from '@agoric/cosmic-proto';
 import {
@@ -804,4 +805,319 @@ test.serial('sendFromSettlementAccount', async t => {
     },
     'reimbursement has mocked data in the right shape',
   );
+});
+
+test('withdrawal-only mode rejects deposit invitations and pool borrowing', async t => {
+  const context = await makeTestContext(t, { withdrawalOnly: true });
+  t.context = context;
+  const {
+    common,
+    startKit,
+    evm: { cctp, txPub },
+  } = context;
+  const { creatorFacet, publicFacet, zoe, invitations, metricsSub } = startKit;
+  t.true(await E(creatorFacet).isWithdrawalOnly());
+  await t.throwsAsync(E(publicFacet).makeDepositInvitation(), {
+    message: /liquidity pool is withdrawal-only/,
+  });
+  const { encumberedBalance } = (await E(metricsSub).getUpdateSince()).value;
+  for (const invitation of invitations.operator) {
+    const operator = await makeOracleOperator(
+      invitation,
+      txPub.subscriber,
+      zoe,
+      t,
+    );
+    await E(operator).watch();
+  }
+  const customer = makeCustomer(
+    'Shutdown customer',
+    cctp,
+    txPub.publisher,
+    common.commonPrivateArgs.feeConfig,
+    common.facadeServices.chainHub,
+  );
+  const sent = await customer.sendFast(t, 1_000_000n, 'osmo1withdrawalonly');
+  await eventLoopIteration();
+  t.like(common.readTxnRecord(sent).at(-1), {
+    status: 'ADVANCE_SKIPPED',
+    risksIdentified: ['liquidity pool is withdrawal-only'],
+  });
+  t.deepEqual(
+    (await E(metricsSub).getUpdateSince()).value.encumberedBalance,
+    encumberedBalance,
+  );
+});
+
+test('persisted withdrawal-only mode blocks old invitations and permits redemption', async t => {
+  const { common, startKit } = await makeTestContext(t);
+  const { zoe, terms, publicFacet, creatorFacet, contractBaggage } = startKit;
+  const USDC = terms.brands.USDC;
+  const amount = AmountMath.make(USDC, 100_000_000n);
+  const proposal = harden({
+    give: { USDC: amount },
+    want: { PoolShare: AmountMath.makeEmpty(terms.brands.PoolShares) },
+  });
+  t.false(await E(creatorFacet).isWithdrawalOnly());
+  const oldInvitation = await E(publicFacet).makeDepositInvitation();
+  const depositSeat = await E(zoe).offer(
+    await E(publicFacet).makeDepositInvitation(),
+    proposal,
+    harden({ USDC: await common.utils.pourPayment(amount) }),
+  );
+  await E(depositSeat).getOfferResult();
+  const shares = await E(depositSeat).getPayout('PoolShare');
+  const shareAmount = await E(terms.issuers.PoolShares).getAmountOf(shares);
+
+  // This fixture's fake vat-admin cannot upgrade. Set the durable latch as the
+  // upgrade does, then exercise the already-issued invitation through real Zoe.
+  contractBaggage.init('liquidityPoolWithdrawalOnly', true);
+  t.true(await E(creatorFacet).isWithdrawalOnly());
+  const rejected = await E(zoe).offer(
+    oldInvitation,
+    proposal,
+    harden({ USDC: await common.utils.pourPayment(amount) }),
+  );
+  await t.throwsAsync(E(rejected).getOfferResult(), {
+    message: /liquidity pool is withdrawal-only/,
+  });
+  t.deepEqual(
+    await E(common.brands.usdc.issuer).getAmountOf(
+      await E(rejected).getPayout('USDC'),
+    ),
+    amount,
+  );
+
+  const withdrawalSeat = await E(zoe).offer(
+    await E(publicFacet).makeWithdrawInvitation(),
+    harden({ give: { PoolShare: shareAmount }, want: { USDC: amount } }),
+    harden({ PoolShare: shares }),
+  );
+  await E(withdrawalSeat).getOfferResult();
+  t.deepEqual(
+    await E(common.brands.usdc.issuer).getAmountOf(
+      await E(withdrawalSeat).getPayout('USDC'),
+    ),
+    amount,
+  );
+});
+
+test('private argument validation rejects unknown upgrade options', async t => {
+  const { commonPrivateArgs } = await setupFastUsdcTest(t);
+  const { privateArgsShape } = contractExports.meta;
+  t.true(matches(harden(commonPrivateArgs), privateArgsShape));
+  t.true(
+    matches(
+      harden({ ...commonPrivateArgs, withdrawalOnly: true }),
+      privateArgsShape,
+    ),
+  );
+  t.false(
+    matches(
+      harden({ ...commonPrivateArgs, unknownUpgradeOption: true }),
+      privateArgsShape,
+    ),
+  );
+});
+
+test('withdrawal-only mode permits repayment of an existing advance', async t => {
+  const context = await makeTestContext(t);
+  t.context = context;
+  const {
+    common,
+    startKit,
+    evm: { cctp, txPub },
+  } = context;
+  const { zoe, instance, invitations, metricsSub, contractBaggage } = startKit;
+  const { usdc } = common.brands;
+  const lp = makeLP(
+    'Remaining LP',
+    purseOf(usdc.issuer, common.utils)(100_000_000n),
+    zoe,
+    instance,
+  );
+  await E(lp).deposit(t, 100_000_000n);
+  for (const invitation of invitations.operator) {
+    const operator = await makeOracleOperator(
+      invitation,
+      txPub.subscriber,
+      zoe,
+      t,
+    );
+    await E(operator).watch();
+  }
+  const customer = makeCustomer(
+    'Pending customer',
+    cctp,
+    txPub.publisher,
+    common.commonPrivateArgs.feeConfig,
+    common.facadeServices.chainHub,
+  );
+  const evidence = await customer.sendFast(
+    t,
+    2_000_000n,
+    'osmo1pendingatshutdown',
+  );
+  await common.utils.transmitVTransferEvent('acknowledgementPacket', -1);
+  t.true(
+    (await E(metricsSub).getUpdateSince()).value.encumberedBalance.value > 0n,
+  );
+  contractBaggage.init('liquidityPoolWithdrawalOnly', true);
+  await context.mint(evidence);
+  t.like(common.readTxnRecord(evidence).at(-1), { status: 'DISBURSED' });
+  t.deepEqual(
+    (await E(metricsSub).getUpdateSince()).value.encumberedBalance,
+    usdc.makeEmpty(),
+  );
+  await E(lp).withdraw(t, 1);
+});
+
+const makeOutstandingAdvance = async (
+  t: ExecutionContext<EReturn<typeof makeTestContext>>,
+) => {
+  const context = await makeTestContext(t);
+  const {
+    common,
+    startKit,
+    evm: { cctp, txPub },
+  } = context;
+  const { zoe, instance, invitations } = startKit;
+  const { usdc } = common.brands;
+  const lp = makeLP(
+    'Closing LP',
+    purseOf(usdc.issuer, common.utils)(100_000_000n),
+    zoe,
+    instance,
+  );
+  await E(lp).deposit(t, 100_000_000n);
+  for (const invitation of invitations.operator) {
+    const operator = await makeOracleOperator(
+      invitation,
+      txPub.subscriber,
+      zoe,
+      t,
+    );
+    await E(operator).watch();
+  }
+  const customer = makeCustomer(
+    'Unsettled customer',
+    cctp,
+    txPub.publisher,
+    common.commonPrivateArgs.feeConfig,
+    common.facadeServices.chainHub,
+  );
+  await customer.sendFast(t, 2_000_000n, 'osmo1pendingatshutdown');
+  await common.utils.transmitVTransferEvent('acknowledgementPacket', -1);
+  return { context, lp };
+};
+
+test('pool bank sweep reduces the settlement debit without fees or new shares', async t => {
+  const { context, lp } = await makeOutstandingAdvance(t);
+  const { common, startKit, addresses } = context;
+  const { creatorFacet, contractBaggage, metricsSub } = startKit;
+  const { usdc } = common.brands;
+  const { value: before, updateCount } = await E(metricsSub).getUpdateSince();
+  t.true(before.encumberedBalance.value > 0n);
+  contractBaggage.init('liquidityPoolWithdrawalOnly', true);
+  const settlement = await E(
+    E(common.bootstrap.bankManager).getBankForAddress(
+      addresses.settlementAccount,
+    ),
+  ).getPurse(usdc.brand);
+  await E(settlement).deposit(
+    await common.utils.pourPayment(usdc.make(12_000_000n)),
+  );
+  const poolBank = await E(
+    E(common.bootstrap.bankManager).getBankForAddress(addresses.poolAccount),
+  ).getPurse(usdc.brand);
+  const sweep = 99_850n;
+  await E(poolBank).deposit(
+    await common.utils.pourPayment(usdc.make(sweep + 7n)),
+  );
+  const poolBankBefore = await E(poolBank).getCurrentAmount();
+  const payment = E(creatorFacet).repayAdvancesForWindDown(sweep);
+  const duplicate = E(creatorFacet).repayAdvancesForWindDown(sweep);
+  const [repaid] = await Promise.all([
+    payment,
+    t.throwsAsync(duplicate, { message: /repayment pending/ }),
+  ]);
+  const firstUpdate = await E(metricsSub).getUpdateSince(updateCount);
+  const { value: after } = AmountMath.isEmpty(
+    firstUpdate.value.encumberedBalance,
+  )
+    ? firstUpdate
+    : await E(metricsSub).getUpdateSince(firstUpdate.updateCount);
+  t.deepEqual(repaid, before.encumberedBalance);
+  t.deepEqual(after.encumberedBalance, usdc.makeEmpty());
+  t.deepEqual(after.shareWorth, before.shareWorth);
+  t.deepEqual(after.totalContractFees, before.totalContractFees);
+  t.deepEqual(after.totalPoolFees, before.totalPoolFees);
+  t.is(
+    (await E(settlement).getCurrentAmount()).value,
+    12_000_000n - (repaid.value - sweep),
+  );
+  t.deepEqual(
+    await E(poolBank).getCurrentAmount(),
+    AmountMath.subtract(poolBankBefore, usdc.make(sweep)),
+  );
+  t.deepEqual(
+    await E(creatorFacet).repayAdvancesForWindDown(0n),
+    usdc.makeEmpty(),
+  );
+  await E(lp).withdraw(t, 1);
+});
+
+test('settlement principal repayment requires withdrawal-only mode', async t => {
+  const {
+    startKit: { creatorFacet },
+  } = await makeTestContext(t);
+  await t.throwsAsync(E(creatorFacet).repayAdvancesForWindDown(0n), {
+    message: /withdrawal-only/,
+  });
+});
+
+test('settlement repayment retains recovery state on shortfall and never repeats an uncertain debit', async t => {
+  const {
+    context: { common, startKit, addresses },
+  } = await makeOutstandingAdvance(t);
+  const { creatorFacet, contractBaggage, metricsSub } = startKit;
+  const { value: before } = await E(metricsSub).getUpdateSince();
+  const { usdc } = common.brands;
+  const poolBank = await E(
+    E(common.bootstrap.bankManager).getBankForAddress(addresses.poolAccount),
+  ).getPurse(usdc.brand);
+  const sweep = 99_850n;
+  await E(poolBank).deposit(await common.utils.pourPayment(usdc.make(sweep)));
+  contractBaggage.init('liquidityPoolWithdrawalOnly', true);
+  await t.throwsAsync(E(creatorFacet).repayAdvancesForWindDown(sweep), {
+    message: /withdrawals failed/,
+  });
+  const state = await E(creatorFacet).getSettlementRepaymentState();
+  const remaining = usdc.make(before.encumberedBalance.value - sweep);
+  t.deepEqual(state?.principal, remaining);
+  t.is(state?.address, addresses.settlementAccount);
+  t.deepEqual(state?.allocation, { USDC: usdc.makeEmpty() });
+  const bridgeCount = common.utils.inspectBankBridge().length;
+  await t.throwsAsync(E(creatorFacet).repayAdvancesForWindDown(sweep), {
+    message: /repayment pending/,
+  });
+  t.is(common.utils.inspectBankBridge().length, bridgeCount);
+  t.deepEqual(
+    (await E(metricsSub).getUpdateSince()).value.encumberedBalance,
+    remaining,
+  );
+});
+
+test('settlement repayment with no outstanding principal makes no bank withdrawal', async t => {
+  const {
+    common,
+    startKit: { creatorFacet },
+  } = await makeTestContext(t, { withdrawalOnly: true });
+  const bridgeCount = common.utils.inspectBankBridge().length;
+  t.deepEqual(
+    await E(creatorFacet).repayAdvancesForWindDown(0n),
+    common.brands.usdc.makeEmpty(),
+  );
+  t.is(common.utils.inspectBankBridge().length, bridgeCount);
+  t.is(await E(creatorFacet).getSettlementRepaymentState(), undefined);
 });
