@@ -13,7 +13,6 @@ on:
 env:
   REGISTRY: ghcr.io
   DOCKER_PLATFORMS: linux/amd64,linux/arm64/v8
-  GCE_ZONE: us-central1-a
 
 jobs:
   snapshot:
@@ -244,51 +243,6 @@ jobs:
           tags: |
             ${{ env.REGISTRY }}/agoric/agoric-sdk:ymax-planner
             ${{ env.REGISTRY }}/agoric/agoric-sdk:${{ env.BUILD_TAG }}
-
-      - name: notify on failure
-        if: failure()
-        uses: ./.github/actions/notify-status
-        with:
-          webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
-
-  # it only actually deploys if there is a change in the Docker digest
-  # and only autodeploys for master.
-  deploy-ymax0-planner:
-    needs: docker-ymax
-    if: needs.docker-ymax.result == 'success' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Auth to Google Cloud (SA key)
-        uses: google-github-actions/auth@v3
-        with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
-
-      - name: Set up gcloud
-        uses: google-github-actions/setup-gcloud@v3
-
-      - name: Check if VM already has docker image digest
-        id: decide
-        shell: bash
-        env:
-          # ymax0-planner vm: https://console.cloud.google.com/compute/instancesDetail/zones/us-central1-a/instances/ymax-planner-template-20250903-125004?inv=1&invt=Ab56Cw&project=simulationlab
-          GCE_INSTANCE: ymax-planner-template-20250903-125004
-          GCE_ZONE: ${{ env.GCE_ZONE }}
-        run: |
-          TARGET="ghcr.io/agoric/agoric-sdk:ymax-planner@${{ needs.docker-ymax.outputs.digest }}"
-          .github/scripts/check_digest.sh "$GCE_INSTANCE" "$GCE_ZONE" "$TARGET" "$GITHUB_OUTPUT"
-
-      - name: Update GCE Ymax0 container (by digest)
-        if: steps.decide.outputs.should_deploy == 'true'
-        shell: bash
-        env:
-          GCE_INSTANCE: ymax-planner-template-20250903-125004
-          GCE_ZONE: ${{ env.GCE_ZONE }}
-        run: |
-          IMAGE="ghcr.io/agoric/agoric-sdk:ymax-planner@${{ needs.docker-ymax.outputs.digest }}"
-          .github/scripts/deploy_vm.sh "$GCE_INSTANCE" "$GCE_ZONE" "$IMAGE"
 
       - name: notify on failure
         if: failure()
