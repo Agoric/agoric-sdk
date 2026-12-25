@@ -32,11 +32,12 @@ import (
 	"github.com/Agoric/agoric-sdk/golang/cosmos/app/recoverylock"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/vm"
 	swingsetkeeper "github.com/Agoric/agoric-sdk/golang/cosmos/x/swingset/keeper"
+	swingsettypes "github.com/Agoric/agoric-sdk/golang/cosmos/x/swingset/types"
 	vbanktypes "github.com/Agoric/agoric-sdk/golang/cosmos/x/vbank/types"
 	vstoragetesting "github.com/Agoric/agoric-sdk/golang/cosmos/x/vstorage/testing"
 )
 
-func newRecoveryBlockFixture(t *testing.T) (recoveryFixture, sdk.AccAddress, abci.RequestFinalizeBlock, dbm.DB) {
+func newRecoveryBlockApp(t *testing.T) (*GaiaApp, dbm.DB) {
 	t.Helper()
 	db := dbm.NewMemDB()
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
@@ -45,9 +46,15 @@ func newRecoveryBlockFixture(t *testing.T) (recoveryFixture, sdk.AccAddress, abc
 	}
 	opts := viper.New()
 	opts.Set(flags.FlagHome, t.TempDir())
+	opts.Set(FlagSwingStoreExportMode, "skip")
 	app := NewAgoricApp(controller, vm.NewAgdServer(), log.NewNopLogger(), db, nil, true,
 		opts, baseapp.SetChainID(recoveryTestChain))
+	return app, db
+}
 
+func newRecoveryBlockFixture(t *testing.T) (recoveryFixture, sdk.AccAddress, abci.RequestFinalizeBlock, dbm.DB) {
+	t.Helper()
+	app, db := newRecoveryBlockApp(t)
 	signer := func(role string) recoverySigner {
 		key := secp256k1.GenPrivKeyFromSecret([]byte("recovery fee isolation test: " + role))
 		return recoverySigner{key: key, addr: sdk.AccAddress(key.PubKey().Address())}
@@ -77,6 +84,41 @@ func newRecoveryBlockFixture(t *testing.T) (recoveryFixture, sdk.AccAddress, abc
 	return f, recipient, abci.RequestFinalizeBlock{
 		Height: 10, Time: blockTime, ProposerAddress: validator.Address,
 	}, db
+}
+
+func TestRecoveryLockEnforcementAfterGenesisImport(t *testing.T) {
+	f, recipient, block, _ := newRecoveryBlockFixture(t)
+	app := f.app
+	ctx := f.ctx.WithBlockHeight(block.Height).WithBlockTime(block.Time)
+	unbonding, err := app.StakingKeeper.UnbondingTime(ctx)
+	require.NoError(t, err)
+	require.NoError(t, app.recoveryLock.Activate(ctx, "RECOVERY_LOCK_TEST", app.StakingKeeper.UnbondingTime))
+	coins := recoveryCoins(1)
+	require.ErrorIs(t, app.BankKeeper.SendCoins(ctx, f.listed.addr, recipient, coins), recoverylock.ErrLocked)
+	_, err = app.FinalizeBlock(&block)
+	require.NoError(t, err)
+	_, err = app.Commit()
+	require.NoError(t, err)
+
+	exported, err := app.ExportAppStateAndValidators(false, nil, nil)
+	require.NoError(t, err)
+	imported, _ := newRecoveryBlockApp(t)
+	// This Go fixture has no SwingStore artifacts to restore.
+	var state GenesisState
+	require.NoError(t, json.Unmarshal(exported.AppState, &state))
+	state[swingsettypes.ModuleName] = imported.DefaultGenesis()[swingsettypes.ModuleName]
+	appState, err := json.Marshal(state)
+	require.NoError(t, err)
+	_, err = imported.InitChain(&abci.RequestInitChain{
+		ChainId: recoveryTestChain, InitialHeight: exported.Height, Time: block.Time.Add(time.Second),
+		AppStateBytes: appState, ConsensusParams: &exported.ConsensusParams,
+	})
+	require.NoError(t, err)
+
+	expiry := block.Time.Add(2*unbonding + 7*24*time.Hour)
+	importCtx := imported.GetContextForFinalizeBlock(nil).WithBlockHeight(exported.Height)
+	require.ErrorIs(t, imported.BankKeeper.SendCoins(importCtx.WithBlockTime(expiry.Add(-time.Nanosecond)), f.listed.addr, recipient, coins), recoverylock.ErrLocked)
+	require.NoError(t, imported.BankKeeper.SendCoins(importCtx.WithBlockTime(expiry), f.listed.addr, recipient, coins))
 }
 
 func TestRecoveryLockFinalizeBlockRecoveryFeeIsolation(t *testing.T) {

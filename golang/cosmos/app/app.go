@@ -1197,6 +1197,11 @@ func (app *GaiaApp) InitChainer(ctx sdk.Context, req *abci.RequestInitChain) (*a
 	// as a default account upon receiving a transfer. See BlockedAddresses().
 	normalizeModuleAccount(ctx, app.AccountKeeper, vbanktypes.ProvisionPoolName)
 	normalizeModuleAccount(ctx, app.AccountKeeper, vbanktypes.ReservePoolName)
+	if recoveryGenesis, ok := genesisState[recoverylock.GenesisKey]; ok {
+		if err := app.recoveryLock.InitGenesis(ctx, recoveryGenesis); err != nil {
+			return nil, fmt.Errorf("import recovery lock genesis: %w", err)
+		}
+	}
 
 	// Init early (before first BeginBlock) to run the potentially lengthy bootstrap
 	if app.bootstrapNeeded {

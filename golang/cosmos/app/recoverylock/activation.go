@@ -181,6 +181,10 @@ func (l *Lock) persistActivation(ctx sdk.Context, record activationRecord, polic
 		return err
 	}
 	record.Policy = sha256.Sum256(body)
+	return l.writeActivation(ctx, record, body)
+}
+
+func (l *Lock) writeActivation(ctx sdk.Context, record activationRecord, body []byte) error {
 	window, err := json.Marshal(record)
 	if err != nil {
 		return err
@@ -240,20 +244,26 @@ func (l *Lock) activate(ctx sdk.Context, files fs.FS, plan string, unbondingTime
 	return nil
 }
 
+func readStoredPolicy(store corestore.KVStore, digest [32]byte) (storedPolicy, error) {
+	var saved storedPolicy
+	body, err := store.Get(append([]byte(policyPrefix), digest[:]...))
+	if err != nil {
+		return saved, err
+	}
+	if sha256.Sum256(body) != digest {
+		return saved, fmt.Errorf("missing or corrupt recovery lock policy")
+	}
+	err = json.Unmarshal(body, &saved)
+	return saved, err
+}
+
 func (l *Lock) storedConfig(store corestore.KVStore, digest [32]byte) *config {
 	if policy, ok := l.policies.Load(digest); ok {
 		return policy.(*config)
 	}
-	body, err := store.Get(append([]byte(policyPrefix), digest[:]...))
+	saved, err := readStoredPolicy(store, digest)
 	if err != nil {
 		panic(fmt.Errorf("read recovery lock policy: %w", err))
-	}
-	if sha256.Sum256(body) != digest {
-		panic("missing or corrupt recovery lock policy")
-	}
-	var saved storedPolicy
-	if err := json.Unmarshal(body, &saved); err != nil {
-		panic(fmt.Errorf("decode recovery lock policy: %w", err))
 	}
 	policy := &config{recovery: saved.Recovery, listed: make(map[string]struct{}, len(saved.Listed)), payers: make(map[string]struct{}, len(saved.Payers))}
 	for _, addr := range saved.Listed {
@@ -264,6 +274,10 @@ func (l *Lock) storedConfig(store corestore.KVStore, digest [32]byte) *config {
 	}
 	l.policies.Store(digest, policy)
 	return policy
+}
+
+func (r activationRecord) activeAt(height int64, blockTime time.Time) bool {
+	return height >= r.Height && (blockTime.IsZero() || blockTime.Before(r.Expiry))
 }
 
 func (l *Lock) activeConfig(ctx sdk.Context) *config {
@@ -284,7 +298,7 @@ func (l *Lock) activeConfig(ctx sdk.Context) *config {
 					blockTime = l.lastTime()
 				}
 			}
-			if height >= record.Height && (blockTime.IsZero() || blockTime.Before(record.Expiry)) {
+			if record.activeAt(height, blockTime) {
 				return l.storedConfig(store, record.Policy)
 			}
 			return nil
