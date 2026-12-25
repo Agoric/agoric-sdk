@@ -13,8 +13,10 @@ import (
 	"strings"
 	"time"
 
+	coreaddress "cosmossdk.io/core/address"
 	corestore "cosmossdk.io/core/store"
 	storetypes "cosmossdk.io/store/types"
+	"github.com/cosmos/cosmos-sdk/codec/address"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
@@ -27,27 +29,28 @@ type planConfig struct {
 }
 
 // ValidatePlanFiles checks the embedded policies and the designated production plan for release.
-func ValidatePlanFiles(plans []string, productionPlan string, modules map[string]bool) error {
+func ValidatePlanFiles(plans []string, productionPlan, accountHRP string, modules map[string]bool) error {
 	files, err := fs.Sub(assets, "params")
 	if err != nil {
 		return err
 	}
-	return validatePlanFiles(files, plans, productionPlan, modules)
+	return validatePlanFiles(files, plans, productionPlan, accountHRP, modules)
 }
 
-func validatePlanFiles(files fs.FS, plans []string, productionPlan string, modules map[string]bool) error {
+func validatePlanFiles(files fs.FS, plans []string, productionPlan, accountHRP string, modules map[string]bool) error {
 	if productionPlan != "" && !slices.Contains(plans, productionPlan) {
 		return fmt.Errorf("production upgrade plan %q is not registered", productionPlan)
 	}
+	fixtureHRP := accountHRP + testAddressSuffix
 	for _, plan := range plans {
 		p, err := readPlanFile(files, plan)
 		if err == nil && p != nil {
-			prefix := accountPrefix
+			prefix := accountHRP
 			// Release validation checks both policy kinds independently of the build tag.
-			if plan != productionPlan && strings.HasPrefix(strings.ToLower(p.RecoveryAddress), testAccountPrefix+"1") {
-				prefix = testAccountPrefix
+			if plan != productionPlan && strings.HasPrefix(strings.ToLower(p.RecoveryAddress), fixtureHRP+"1") {
+				prefix = fixtureHRP
 			}
-			_, err = p.buildPolicy(files, prefix, modules)
+			_, err = p.buildPolicy(files, address.NewBech32Codec(prefix), modules)
 		}
 		if err != nil {
 			return fmt.Errorf("recovery lock plan %q: %w", plan, err)
@@ -109,17 +112,17 @@ func readPlanFile(files fs.FS, plan string) (*planConfig, error) {
 	return &p, nil
 }
 
-func configForPlan(files fs.FS, plan string, modules map[string]bool) (*config, error) {
+func configForPlan(files fs.FS, plan string, codec coreaddress.Codec, modules map[string]bool) (*config, error) {
 	p, err := readPlanFile(files, plan)
 	if err != nil || p == nil {
 		return nil, err
 	}
-	return p.buildPolicy(files, policyAddressPrefix, modules)
+	return p.buildPolicy(files, codec, modules)
 }
 
-func (p *planConfig) buildPolicy(files fs.FS, prefix string, modules map[string]bool) (*config, error) {
-	if len(p.FeePayers) < 1 || len(p.FeePayers) > 16 {
-		return nil, fmt.Errorf("recovery lock needs 1 to 16 fee payers")
+func (p *planConfig) buildPolicy(files fs.FS, codec coreaddress.Codec, modules map[string]bool) (*config, error) {
+	if len(p.FeePayers) == 0 {
+		return nil, fmt.Errorf("recovery lock needs at least one fee payer")
 	}
 	path := strings.TrimPrefix(p.List, "./")
 	if path == "." || !fs.ValidPath(path) {
@@ -129,7 +132,7 @@ func (p *planConfig) buildPolicy(files fs.FS, prefix string, modules map[string]
 	if err != nil {
 		return nil, err
 	}
-	return buildPolicy(p.RecoveryAddress, p.FeePayers, p.ListSHA256, p.ListCount, prefix, list, modules)
+	return buildPolicy(p.RecoveryAddress, p.FeePayers, p.ListSHA256, p.ListCount, codec, list, modules)
 }
 
 // These application-private keys are in the upgrade store. Their namespace is
@@ -212,7 +215,7 @@ func (l *Lock) Activate(ctx sdk.Context, plan string, unbondingTime func(context
 }
 
 func (l *Lock) activate(ctx sdk.Context, files fs.FS, plan string, unbondingTime func(context.Context) (time.Duration, error)) error {
-	policy, err := configForPlan(files, plan, l.modules)
+	policy, err := configForPlan(files, plan, l.policyAddr, l.modules)
 	if err != nil {
 		return fmt.Errorf("configure recovery lock for %q: %w", plan, err)
 	}

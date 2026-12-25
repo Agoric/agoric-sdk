@@ -1,6 +1,7 @@
 package recoverylock
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	_ "embed"
@@ -11,12 +12,24 @@ import (
 	"testing/fstest"
 	"time"
 
+	coreaddress "cosmossdk.io/core/address"
 	storetypes "cosmossdk.io/store/types"
+	"github.com/cosmos/cosmos-sdk/codec/address"
 	"github.com/cosmos/cosmos-sdk/runtime"
 	"github.com/cosmos/cosmos-sdk/testutil"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/stretchr/testify/require"
 )
+
+const (
+	accountPrefix       = "agoric"
+	testAccountPrefix   = accountPrefix + testAddressSuffix
+	policyAddressPrefix = accountPrefix + policyAddressSuffix
+)
+
+func testPolicyAddressCodec() coreaddress.Codec {
+	return PolicyAddressCodec(address.NewBech32Codec(accountPrefix), accountPrefix)
+}
 
 const activationTestPlan = "activation-test"
 
@@ -45,15 +58,15 @@ func TestRecoveryLockReleasePolicyEligibility(t *testing.T) {
 	files["test.json"] = &fstest.MapFile{Data: fixturePolicy}
 	files["test-web3auth.txt"] = &fstest.MapFile{Data: fixtureWallets}
 	plans := []string{activationTestPlan, "test-plan"}
-	require.NoError(t, validatePlanFiles(files, plans, activationTestPlan, nil))
-	require.ErrorContains(t, validatePlanFiles(files, plans, "test-plan", nil),
-		`expected Bech32 prefix "agoric"`)
-	require.ErrorContains(t, validatePlanFiles(files, plans, "missing", nil), "is not registered")
+	require.NoError(t, validatePlanFiles(files, plans, activationTestPlan, accountPrefix, nil))
+	require.ErrorContains(t, validatePlanFiles(files, plans, "test-plan", accountPrefix, nil),
+		`expected 'agoric'`)
+	require.ErrorContains(t, validatePlanFiles(files, plans, "missing", accountPrefix, nil), "is not registered")
 	productionPolicy, err := readPlanFile(files, activationTestPlan)
 	require.NoError(t, err)
-	production, err := productionPolicy.buildPolicy(files, accountPrefix, nil)
+	production, err := productionPolicy.buildPolicy(files, address.NewBech32Codec(accountPrefix), nil)
 	require.NoError(t, err)
-	require.ErrorContains(t, validatePlanFiles(files, plans, activationTestPlan, map[string]bool{string(production.recovery): true}),
+	require.ErrorContains(t, validatePlanFiles(files, plans, activationTestPlan, accountPrefix, map[string]bool{string(production.recovery): true}),
 		"duplicate or module address")
 }
 
@@ -62,14 +75,14 @@ func TestRecoveryLockPlanFileContracts(t *testing.T) {
 		"opt-out.json": {Data: []byte(`{}`)},
 		"null.json":    {Data: []byte(`null`)},
 	}
-	policy, err := configForPlan(files, "opt-out", nil)
+	policy, err := configForPlan(files, "opt-out", testPolicyAddressCodec(), nil)
 	require.NoError(t, err)
 	require.Nil(t, policy)
-	_, err = configForPlan(files, "missing", nil)
+	_, err = configForPlan(files, "missing", testPolicyAddressCodec(), nil)
 	require.ErrorIs(t, err, fs.ErrNotExist)
-	_, err = configForPlan(files, "null", nil)
+	_, err = configForPlan(files, "null", testPolicyAddressCodec(), nil)
 	require.ErrorContains(t, err, "must be a JSON object")
-	_, err = configForPlan(files, "../opt-out", nil)
+	_, err = configForPlan(files, "../opt-out", testPolicyAddressCodec(), nil)
 	require.ErrorContains(t, err, "invalid recovery lock plan name")
 }
 
@@ -98,31 +111,47 @@ func TestRecoveryLockSharedProductionPolicy(t *testing.T) {
 	files["policies/mainnet-wallets.json"] = files[activationTestPlan+".json"]
 	p, err := readPlanFile(files, "plan")
 	require.NoError(t, err)
-	policy, err := p.buildPolicy(files, accountPrefix, nil)
+	policy, err := p.buildPolicy(files, address.NewBech32Codec(accountPrefix), nil)
 	require.NoError(t, err)
 	require.Len(t, policy.listed, 476)
 }
 
-func TestRecoveryLockFeePayerLimits(t *testing.T) {
+func TestRecoveryLockFeePayersUseApplicationAddressFormat(t *testing.T) {
 	files := activationTestFiles()
 	p, err := readPlanFile(files, activationTestPlan)
 	require.NoError(t, err)
-	wallets := strings.SplitN(string(listedFile), "\n", 17)
-	list := []byte(wallets[16])
+	codec := address.NewBech32Codec(accountPrefix)
+	wallets := strings.SplitN(string(listedFile), "\n", 18)
+	list := []byte(wallets[17])
 	files["web3auth.txt"] = &fstest.MapFile{Data: list}
-	p.ListCount -= 16
+	p.ListCount -= 17
 	p.ListSHA256 = fmt.Sprintf("%x", sha256.Sum256(list))
-	for _, count := range []int{1, 16} {
-		p.FeePayers = wallets[:count]
-		cfg, err := p.buildPolicy(files, accountPrefix, nil)
-		require.NoError(t, err)
-		require.Len(t, cfg.payers, count)
-	}
-	for _, count := range []int{0, 17} {
-		p.FeePayers = make([]string, count)
-		_, err := p.buildPolicy(files, accountPrefix, nil)
-		require.ErrorContains(t, err, "needs 1 to 16 fee payers")
-	}
+
+	// The codec accepts a 32-byte account and the policy accepts more than 16 payers.
+	longAddress := bytes.Repeat([]byte{42}, 32)
+	wallets[0], err = codec.BytesToString(longAddress)
+	require.NoError(t, err)
+	p.FeePayers = wallets[:17]
+	cfg, err := p.buildPolicy(files, codec, nil)
+	require.NoError(t, err)
+	require.Len(t, cfg.payers, 17)
+	require.True(t, cfg.isFeePayer(longAddress))
+	lock, ctx := recoveryActivationContext(t)
+	require.NoError(t, lock.persistActivation(ctx, activationRecord{
+		Plan: activationTestPlan, Height: ctx.BlockHeight(), BlockTime: ctx.BlockTime(),
+		Expiry: ctx.BlockTime().Add(time.Hour),
+	}, cfg))
+	genesis, err := lock.ExportGenesis(ctx)
+	require.NoError(t, err)
+	imported, importCtx := recoveryActivationContext(t)
+	restore, err := imported.PrepareGenesis(importCtx, genesis)
+	require.NoError(t, err)
+	require.NoError(t, restore())
+	require.Equal(t, cfg, imported.activeConfig(importCtx))
+
+	p.FeePayers = nil
+	_, err = p.buildPolicy(files, codec, nil)
+	require.ErrorContains(t, err, "needs at least one fee payer")
 }
 
 func TestRecoveryLockInvalidPlanConfiguration(t *testing.T) {
@@ -140,7 +169,7 @@ func TestRecoveryLockInvalidPlanConfiguration(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := fstest.MapFS{"plan.json": {Data: []byte(tc.entry)}}
-			_, err := configForPlan(files, "plan", nil)
+			_, err := configForPlan(files, "plan", testPolicyAddressCodec(), nil)
 			require.ErrorContains(t, err, tc.want)
 		})
 	}
@@ -151,7 +180,7 @@ func recoveryActivationContext(t *testing.T) (*Lock, sdk.Context) {
 	key := storetypes.NewKVStoreKey("test")
 	store := testutil.DefaultContextWithDB(t, key, storetypes.NewTransientStoreKey("transient"))
 	t.Cleanup(func() { require.NoError(t, store.DB.Close()) })
-	return &Lock{store: runtime.NewKVStoreService(key)}, store.Ctx.
+	return &Lock{store: runtime.NewKVStoreService(key), policyAddr: testPolicyAddressCodec()}, store.Ctx.
 		WithBlockHeight(10).WithBlockTime(time.Unix(500, 987).UTC())
 }
 
@@ -160,7 +189,7 @@ func TestRecoveryLockProductionPlans(t *testing.T) {
 	require.NoError(t, err)
 	production, err := readPlanFile(files, "production")
 	require.NoError(t, err)
-	want, err := production.buildPolicy(files, accountPrefix, nil)
+	want, err := production.buildPolicy(files, address.NewBech32Codec(accountPrefix), nil)
 	require.NoError(t, err)
 	for _, plan := range []string{"UNRELEASED_A3P_INTEGRATION", "UNRELEASED_devnet", "UNRELEASED_emerynet"} {
 		t.Run(plan, func(t *testing.T) {
@@ -170,7 +199,7 @@ func TestRecoveryLockProductionPlans(t *testing.T) {
 				return 21 * 24 * time.Hour, nil
 			})
 			if testBuild {
-				require.ErrorContains(t, err, `expected Bech32 prefix "agorictest"`)
+				require.ErrorContains(t, err, `expected 'agorictest'`)
 				require.Nil(t, l.activeConfig(ctx))
 				return
 			}
@@ -198,7 +227,7 @@ func TestRecoveryLockTestPlanOnSyntheticMainnetRequiresTestBuild(t *testing.T) {
 		return 21 * 24 * time.Hour, nil
 	})
 	if !testBuild {
-		require.ErrorContains(t, err, `expected Bech32 prefix "agoric"`)
+		require.ErrorContains(t, err, `expected 'agoric'`)
 		require.Nil(t, l.activeConfig(ctx))
 		return
 	}
@@ -230,7 +259,7 @@ func TestRecoveryLockActivationIsPersisted(t *testing.T) {
 	require.Equal(t, int64(10), record.Height)
 	require.Equal(t, ctx.BlockTime(), record.BlockTime)
 	require.Equal(t, ctx.BlockTime().Add(49*24*time.Hour), record.Expiry)
-	reopened := &Lock{store: l.store}
+	reopened := &Lock{store: l.store, policyAddr: l.policyAddr}
 	require.Len(t, reopened.activeConfig(ctx.WithIsCheckTx(true)).listed, walletCount)
 	require.NotNil(t, reopened.activeConfig(ctx.WithIsReCheckTx(true)))
 	require.NotNil(t, reopened.activeConfig(ctx.WithBlockTime(record.Expiry.Add(-time.Nanosecond))))

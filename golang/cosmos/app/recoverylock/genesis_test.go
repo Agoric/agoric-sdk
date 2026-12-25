@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cosmos/cosmos-sdk/codec/address"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,11 +25,24 @@ func TestRecoveryLockGenesisExportsOnlyActiveWindow(t *testing.T) {
 	}))
 	data, err = lock.ExportGenesis(ctx)
 	require.NoError(t, err)
+	require.Contains(t, string(data), policyAddressPrefix+"1")
 	var exported genesisState
 	require.NoError(t, json.Unmarshal(data, &exported))
 	require.Equal(t, plan, exported.Activation.Plan)
 	imported, importCtx := recoveryActivationContext(t)
-	require.NoError(t, imported.InitGenesis(importCtx, data))
+	restore, err := imported.PrepareGenesis(importCtx, data)
+	require.NoError(t, err)
+	require.NoError(t, restore())
+
+	otherPrefix := testAccountPrefix
+	if testBuild {
+		otherPrefix = accountPrefix
+	}
+	other, otherCtx := recoveryActivationContext(t)
+	other.policyAddr = address.NewBech32Codec(otherPrefix)
+	_, err = other.PrepareGenesis(otherCtx, data)
+	require.ErrorContains(t, err, "hrp does not match bech32 prefix")
+	require.Nil(t, other.activeConfig(otherCtx))
 	require.Equal(t, lock.activeConfig(ctx), imported.activeConfig(importCtx))
 
 	// An export immediately after opening the database can have an empty context time.
@@ -41,6 +55,7 @@ func TestRecoveryLockGenesisExportsOnlyActiveWindow(t *testing.T) {
 	exported.Activation.Policy[0] ^= 1
 	data, err = json.Marshal(exported)
 	require.NoError(t, err)
-	require.ErrorContains(t, rejected.InitGenesis(rejectCtx, data), "policy digest mismatch")
+	_, err = rejected.PrepareGenesis(rejectCtx, data)
+	require.ErrorContains(t, err, "policy digest mismatch")
 	require.Nil(t, rejected.activeConfig(rejectCtx))
 }

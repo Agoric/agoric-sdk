@@ -7,13 +7,19 @@ import (
 	"fmt"
 	"strings"
 
+	coreaddress "cosmossdk.io/core/address"
 	"github.com/cosmos/cosmos-sdk/codec/address"
 )
 
-const (
-	accountPrefix     = "agoric"
-	testAccountPrefix = "agorictest"
-)
+const testAddressSuffix = "test"
+
+// PolicyAddressCodec reuses the app account codec in ordinary builds.
+func PolicyAddressCodec(accountCodec coreaddress.Codec, accountHRP string) coreaddress.Codec {
+	if policyAddressSuffix == "" {
+		return accountCodec
+	}
+	return address.NewBech32Codec(accountHRP + policyAddressSuffix)
+}
 
 //go:embed params
 var assets embed.FS
@@ -38,7 +44,7 @@ func (c *config) isFeePayer(addr []byte) bool {
 	return ok
 }
 
-func buildPolicy(recovery string, payers []string, digest string, count int, prefix string, listed []byte, modules map[string]bool) (*config, error) {
+func buildPolicy(recovery string, payers []string, digest string, count int, ac coreaddress.Codec, listed []byte, modules map[string]bool) (*config, error) {
 	if got := fmt.Sprintf("%x", sha256.Sum256(listed)); got != digest {
 		return nil, fmt.Errorf("recovery lock list digest mismatch")
 	}
@@ -51,14 +57,10 @@ func buildPolicy(recovery string, payers []string, digest string, count int, pre
 		payers: make(map[string]struct{}, len(payers)),
 	}
 	seen := make(map[string]bool, len(lines))
-	ac := address.NewBech32Codec(prefix)
 	decode := func(s string) ([]byte, error) {
 		raw, err := ac.StringToBytes(s)
 		if err != nil {
-			return nil, fmt.Errorf("invalid recovery lock address %q with expected Bech32 prefix %q: %w", s, prefix, err)
-		}
-		if len(raw) != 20 {
-			return nil, fmt.Errorf("recovery lock address %q must be 20 bytes", s)
+			return nil, fmt.Errorf("invalid recovery lock address %q: %w", s, err)
 		}
 		key := string(raw)
 		if seen[key] || modules[key] {

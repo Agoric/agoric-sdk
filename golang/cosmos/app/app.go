@@ -395,7 +395,7 @@ func NewAgoricApp(
 		runtime.NewKVStoreService(keys[authtypes.StoreKey]),
 		authtypes.ProtoBaseAccount,
 		maccPerms,
-		authcodec.NewBech32Codec(sdk.GetConfig().GetBech32AccountAddrPrefix()),
+		accountAddressCodec(),
 		sdk.GetConfig().GetBech32AccountAddrPrefix(),
 		authtypes.NewModuleAddress(govtypes.ModuleName).String(),
 	)
@@ -425,7 +425,7 @@ func NewAgoricApp(
 		return info.Timestamp
 	}
 	app.recoveryLock = recoverylock.New(recoveryLockModuleAddresses(), appCodec,
-		app.AccountKeeper.AddressCodec(), &app.DistrKeeper, &app.SwingSetKeeper, bApp.LastBlockHeight, lastBlockTime,
+		app.AccountKeeper.AddressCodec(), sdk.GetConfig().GetBech32AccountAddrPrefix(), &app.DistrKeeper, &app.SwingSetKeeper, bApp.LastBlockHeight, lastBlockTime,
 		runtime.NewKVStoreService(keys[upgradetypes.StoreKey]))
 	app.BankKeeper.AppendSendRestriction(app.recoveryLock.SendRestriction)
 	lockRouter := recoverylock.Router{Inner: app.MsgServiceRouter(), L: app.recoveryLock}
@@ -1187,6 +1187,15 @@ func (app *GaiaApp) InitChainer(ctx sdk.Context, req *abci.RequestInitChain) (*a
 		return nil, err
 	}
 
+	var restoreRecoveryLock func() error
+	if recoveryGenesis, ok := genesisState[recoverylock.GenesisKey]; ok {
+		var err error
+		restoreRecoveryLock, err = app.recoveryLock.PrepareGenesis(ctx, recoveryGenesis)
+		if err != nil {
+			return nil, fmt.Errorf("import recovery lock genesis: %w", err)
+		}
+	}
+
 	app.UpgradeKeeper.SetModuleVersionMap(ctx, app.ModuleManager.GetVersionMap())
 	res, err := app.ModuleManager.InitGenesis(ctx, app.appCodec, genesisState)
 	if err != nil {
@@ -1197,8 +1206,8 @@ func (app *GaiaApp) InitChainer(ctx sdk.Context, req *abci.RequestInitChain) (*a
 	// as a default account upon receiving a transfer. See BlockedAddresses().
 	normalizeModuleAccount(ctx, app.AccountKeeper, vbanktypes.ProvisionPoolName)
 	normalizeModuleAccount(ctx, app.AccountKeeper, vbanktypes.ReservePoolName)
-	if recoveryGenesis, ok := genesisState[recoverylock.GenesisKey]; ok {
-		if err := app.recoveryLock.InitGenesis(ctx, recoveryGenesis); err != nil {
+	if restoreRecoveryLock != nil {
+		if err := restoreRecoveryLock(); err != nil {
 			return nil, fmt.Errorf("import recovery lock genesis: %w", err)
 		}
 	}

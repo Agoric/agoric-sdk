@@ -29,6 +29,7 @@ import (
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Agoric/agoric-sdk/golang/cosmos/agoric"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/app/recoverylock"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/vm"
 	swingsetkeeper "github.com/Agoric/agoric-sdk/golang/cosmos/x/swingset/keeper"
@@ -36,6 +37,8 @@ import (
 	vbanktypes "github.com/Agoric/agoric-sdk/golang/cosmos/x/vbank/types"
 	vstoragetesting "github.com/Agoric/agoric-sdk/golang/cosmos/x/vstorage/testing"
 )
+
+func init() { agoric.SetAgoricConfig(sdk.GetConfig()) }
 
 func newRecoveryBlockApp(t *testing.T) (*GaiaApp, dbm.DB) {
 	t.Helper()
@@ -47,6 +50,7 @@ func newRecoveryBlockApp(t *testing.T) (*GaiaApp, dbm.DB) {
 	opts := viper.New()
 	opts.Set(flags.FlagHome, t.TempDir())
 	opts.Set(FlagSwingStoreExportMode, "skip")
+	opts.Set(FlagSwingStoreExportDir, t.TempDir())
 	app := NewAgoricApp(controller, vm.NewAgdServer(), log.NewNopLogger(), db, nil, true,
 		opts, baseapp.SetChainID(recoveryTestChain))
 	return app, db
@@ -119,6 +123,25 @@ func TestRecoveryLockEnforcementAfterGenesisImport(t *testing.T) {
 	importCtx := imported.GetContextForFinalizeBlock(nil).WithBlockHeight(exported.Height)
 	require.ErrorIs(t, imported.BankKeeper.SendCoins(importCtx.WithBlockTime(expiry.Add(-time.Nanosecond)), f.listed.addr, recipient, coins), recoverylock.ErrLocked)
 	require.NoError(t, imported.BankKeeper.SendCoins(importCtx.WithBlockTime(expiry), f.listed.addr, recipient, coins))
+}
+
+func TestRecoveryLockRejectsInvalidGenesisBeforeSwingStoreRestore(t *testing.T) {
+	app, _ := newRecoveryBlockApp(t)
+	state := app.DefaultGenesis()
+	state[recoverylock.GenesisKey] = json.RawMessage(`{}`)
+	var swingState map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(state[swingsettypes.ModuleName], &swingState))
+	swingState["swing_store_export_data_hash"] = json.RawMessage(`"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`)
+	// The fixture has no SwingStore export directory, so reaching restore would panic.
+	var err error
+	state[swingsettypes.ModuleName], err = json.Marshal(swingState)
+	require.NoError(t, err)
+	appState, err := json.Marshal(state)
+	require.NoError(t, err)
+	_, err = app.InitChain(&abci.RequestInitChain{
+		ChainId: recoveryTestChain, InitialHeight: 10, Time: time.Unix(100, 0), AppStateBytes: appState,
+	})
+	require.ErrorContains(t, err, "invalid recovery lock genesis window")
 }
 
 func TestRecoveryLockFinalizeBlockRecoveryFeeIsolation(t *testing.T) {

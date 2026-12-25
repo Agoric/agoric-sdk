@@ -19,7 +19,7 @@ func TestRecoveryLockEmbeddedWallets(t *testing.T) {
 	require.NoError(t, err)
 	p, err := readPlanFile(files, "production")
 	require.NoError(t, err)
-	cfg, err := p.buildPolicy(files, accountPrefix, nil)
+	cfg, err := p.buildPolicy(files, address.NewBech32Codec(accountPrefix), nil)
 	require.NoError(t, err)
 	require.Len(t, cfg.listed, 476)
 	recovery, err := address.NewBech32Codec(accountPrefix).BytesToString(cfg.recovery)
@@ -31,10 +31,10 @@ func TestRecoveryLockEmbeddedWallets(t *testing.T) {
 		require.True(t, cfg.isFeePayer(key))
 	}
 	p.ListCount--
-	_, err = p.buildPolicy(files, accountPrefix, nil)
+	_, err = p.buildPolicy(files, address.NewBech32Codec(accountPrefix), nil)
 	require.ErrorContains(t, err, "count")
 	p.ListCount++
 	p.ListSHA256 = ""
-	_, err = p.buildPolicy(files, accountPrefix, nil)
+	_, err = p.buildPolicy(files, address.NewBech32Codec(accountPrefix), nil)
 	require.ErrorContains(t, err, "digest")
 }

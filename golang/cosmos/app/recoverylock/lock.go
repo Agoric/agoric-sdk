@@ -32,16 +32,18 @@ type Lock struct {
 	testConfig
 	cdc        codec.Codec
 	addr       address.Codec
+	policyAddr address.Codec
 	distr      WithdrawAddrKeeper
 	bundles    BundleReader
 	lastHeight func() int64
 	lastTime   func() time.Time
 }
 
-func New(modules map[string]bool, cdc codec.Codec, addr address.Codec, distr WithdrawAddrKeeper, bundles BundleReader, lastHeight func() int64, lastTime func() time.Time, store corestore.KVStoreService) *Lock {
+func New(modules map[string]bool, cdc codec.Codec, addr address.Codec, accountHRP string, distr WithdrawAddrKeeper, bundles BundleReader, lastHeight func() int64, lastTime func() time.Time, store corestore.KVStoreService) *Lock {
 	return &Lock{
 		store: store, modules: modules,
-		cdc: cdc, addr: addr, distr: distr, bundles: bundles, lastHeight: lastHeight, lastTime: lastTime,
+		policyAddr: PolicyAddressCodec(addr, accountHRP),
+		cdc:        cdc, addr: addr, distr: distr, bundles: bundles, lastHeight: lastHeight, lastTime: lastTime,
 	}
 }
 

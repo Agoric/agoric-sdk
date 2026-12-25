@@ -8,7 +8,7 @@ import (
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
-const policyAddressPrefix = testAccountPrefix
+const policyAddressSuffix = testAddressSuffix
 
 type testConfig struct {
 	config *config

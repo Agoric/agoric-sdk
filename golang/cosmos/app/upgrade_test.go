@@ -4,8 +4,10 @@ import (
 	"os"
 	"testing"
 
+	"github.com/Agoric/agoric-sdk/golang/cosmos/agoric"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/app/recoverylock"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/vm"
+	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -71,5 +73,7 @@ func TestRecoveryLockPlanFiles(t *testing.T) {
 	if productionPlan == "" && isUpgradeNameOfThisVersion("UNRELEASED_main") {
 		productionPlan = "UNRELEASED_main"
 	}
-	require.NoError(t, recoverylock.ValidatePlanFiles(upgradeNamesOfThisVersion, productionPlan, recoveryLockModuleAddresses()))
+	config := sdk.NewConfig()
+	agoric.SetAgoricConfig(config)
+	require.NoError(t, recoverylock.ValidatePlanFiles(upgradeNamesOfThisVersion, productionPlan, config.GetBech32AccountAddrPrefix(), recoveryLockModuleAddresses()))
 }

@@ -4,7 +4,7 @@ package recoverylock
 
 import sdk "github.com/cosmos/cosmos-sdk/types"
 
-const policyAddressPrefix = accountPrefix
+const policyAddressSuffix = ""
 
 type testConfig struct{}
 
