@@ -9,6 +9,7 @@ COPY golang/cosmos/go.mod golang/cosmos/go.sum ./
 RUN go mod download
 
 COPY golang/cosmos ./
+COPY golang/embargo ../embargo
 
 # Optional, set in workflow push the SDK image but not in builds for test
 ARG GIT_COMMIT
@@ -64,7 +65,8 @@ RUN yarn build:gyp
 WORKDIR /usr/src/agoric-sdk/
 RUN mkdir golang/tmp && \
   mv golang/cosmos/package.json golang/cosmos/build golang/cosmos/index.cjs golang/tmp/ && \
-  rm -rf golang/cosmos && mv golang/tmp golang/cosmos
+  rm -rf golang/cosmos golang/embargo && \
+  mv golang/tmp golang/cosmos
 
 ###############################
 # The js build container
