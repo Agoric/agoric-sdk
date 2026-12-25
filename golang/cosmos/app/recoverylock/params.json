@@ -1,0 +1,16 @@
+{
+  "recovery_address": "agoric1atuap9kfnt6y8ykvn3437e7j3z8qffh3jk3y72",
+  "fee_payers": [
+    "agoric1mhwea2pnk7td6pt44fwl2r8vx4nhm2dcnv98td",
+    "agoric1m0rl5rjq8djmzm9heqzhwlxd8l7aj4v37a58ah"
+  ],
+  "activation_height": "SET_BEFORE_TAG",
+  "activation_time_estimate": "SET_BEFORE_TAG",
+  "estimate_ref_height": "SET_BEFORE_TAG",
+  "estimate_ref_time": "SET_BEFORE_TAG",
+  "expiry_time": "SET_BEFORE_TAG",
+  "unbonding_seconds": 1814400,
+  "list_sha256": "342257b8f89b5eac239ce45c5127a238b067452824b2a48a5c713983feed429a",
+  "list_count": 476,
+  "test_values": false
+}
