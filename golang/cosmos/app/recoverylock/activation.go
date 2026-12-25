@@ -9,62 +9,69 @@ import (
 	"io/fs"
 	"maps"
 	"math"
+	"math/big"
 	"slices"
 	"strings"
 	"time"
 
 	coreaddress "cosmossdk.io/core/address"
 	corestore "cosmossdk.io/core/store"
+	sdkmath "cosmossdk.io/math"
 	storetypes "cosmossdk.io/store/types"
 	"github.com/cosmos/cosmos-sdk/codec/address"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
 
 type planConfig struct {
-	List            string   `json:"list"`
-	ListSHA256      string   `json:"list_sha256"`
-	ListCount       int      `json:"list_count"`
-	RecoveryAddress string   `json:"recovery_address"`
-	FeePayers       []string `json:"fee_payers"`
+	List            string             `json:"list"`
+	ListSHA256      string             `json:"list_sha256"`
+	ListCount       int                `json:"list_count"`
+	RecoveryAddress string             `json:"recovery_address"`
+	FeePayers       []string           `json:"fee_payers"`
+	ExpiryMargin    *int64             `json:"expiry_margin"`
+	UnbondingFactor *sdkmath.LegacyDec `json:"unbonding_factor"`
 }
 
-// ValidatePlanFiles checks the embedded policies and the designated production plan for release.
-func ValidatePlanFiles(plans []string, productionPlan, accountHRP string, modules map[string]bool) error {
+// ValidatePlanFiles checks the embedded policies using their respective address prefixes.
+func ValidatePlanFiles(plans []string, accountHRP string, modules map[string]bool) error {
 	files, err := fs.Sub(assets, "params")
 	if err != nil {
 		return err
 	}
-	return validatePlanFiles(files, plans, productionPlan, accountHRP, modules)
+	return validatePlanFiles(files, plans, accountHRP, modules)
 }
 
-func validatePlanFiles(files fs.FS, plans []string, productionPlan, accountHRP string, modules map[string]bool) error {
-	if productionPlan != "" && !slices.Contains(plans, productionPlan) {
-		return fmt.Errorf("production upgrade plan %q is not registered", productionPlan)
+// ValidatePlanFile checks a single embedded policy against the supplied codec.
+func ValidatePlanFile(plan string, codec coreaddress.Codec, modules map[string]bool) error {
+	files, err := fs.Sub(assets, "params")
+	if err != nil {
+		return err
 	}
+	_, err = configForPlan(files, plan, codec, modules)
+	return err
+}
+
+func validatePlanFiles(files fs.FS, plans []string, accountHRP string, modules map[string]bool) error {
 	fixtureHRP := accountHRP + testAddressSuffix
 	for _, plan := range plans {
 		p, err := readPlanFile(files, plan)
 		if err == nil && p != nil {
 			prefix := accountHRP
 			// Release validation checks both policy kinds independently of the build tag.
-			if plan != productionPlan && strings.HasPrefix(strings.ToLower(p.RecoveryAddress), fixtureHRP+"1") {
+			if strings.HasPrefix(strings.ToLower(p.RecoveryAddress), fixtureHRP+"1") {
 				prefix = fixtureHRP
 			}
 			_, err = p.buildPolicy(files, address.NewBech32Codec(prefix), modules)
 		}
 		if err != nil {
-			return fmt.Errorf("recovery lock plan %q: %w", plan, err)
+			return fmt.Errorf("recovery lock plan %q: %s", plan, err)
 		}
 	}
 	return nil
 }
 
 func readPlanFile(files fs.FS, plan string) (*planConfig, error) {
-	filename := plan + ".json"
-	if !fs.ValidPath(plan) || plan == "." || strings.ContainsAny(plan, `/\`) {
-		return nil, fmt.Errorf("invalid recovery lock plan name %q", plan)
-	}
-	entry, err := fs.ReadFile(files, filename)
+	entry, err := fs.ReadFile(files, plan+".json")
 	if err != nil {
 		return nil, err
 	}
@@ -82,13 +89,9 @@ func readPlanFile(files fs.FS, plan string) (*planConfig, error) {
 	}
 
 	if reference, exists := fields["policy"]; exists && len(fields) == 1 {
-		name, ok := reference.(string)
+		policyFile, ok := reference.(string)
 		if !ok {
 			return nil, fmt.Errorf("embedded recovery lock policy path must be a string")
-		}
-		policyFile := strings.TrimPrefix(name, "./")
-		if !fs.ValidPath(policyFile) || strings.Contains(policyFile, `\`) || !strings.HasSuffix(policyFile, ".json") {
-			return nil, fmt.Errorf("invalid embedded recovery lock policy path %q", name)
 		}
 		entry, err = fs.ReadFile(files, policyFile)
 		if err != nil {
@@ -96,7 +99,7 @@ func readPlanFile(files fs.FS, plan string) (*planConfig, error) {
 		}
 		value, err := strictJSON(entry)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", policyFile, err)
+			return nil, fmt.Errorf("%s: %s", policyFile, err)
 		}
 		if fields, ok := value.(map[string]any); !ok || len(fields) == 0 {
 			return nil, fmt.Errorf("%s: referenced recovery lock policy must be a nonempty JSON object", policyFile)
@@ -108,6 +111,12 @@ func readPlanFile(files fs.FS, plan string) (*planConfig, error) {
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&p); err != nil {
 		return nil, err
+	}
+	if p.ExpiryMargin == nil || *p.ExpiryMargin < 0 || *p.ExpiryMargin > math.MaxInt64/int64(time.Second) {
+		return nil, fmt.Errorf("expiry_margin must be a nonnegative number of seconds that fits in a duration")
+	}
+	if p.UnbondingFactor == nil || !p.UnbondingFactor.IsPositive() {
+		return nil, fmt.Errorf("unbonding_factor must be a positive decimal string")
 	}
 	return &p, nil
 }
@@ -124,11 +133,7 @@ func (p *planConfig) buildPolicy(files fs.FS, codec coreaddress.Codec, modules m
 	if len(p.FeePayers) == 0 {
 		return nil, fmt.Errorf("recovery lock needs at least one fee payer")
 	}
-	path := strings.TrimPrefix(p.List, "./")
-	if path == "." || !fs.ValidPath(path) {
-		return nil, fmt.Errorf("invalid embedded recovery lock list path %q", p.List)
-	}
-	list, err := fs.ReadFile(files, path)
+	list, err := fs.ReadFile(files, p.List)
 	if err != nil {
 		return nil, err
 	}
@@ -137,8 +142,8 @@ func (p *planConfig) buildPolicy(files fs.FS, codec coreaddress.Codec, modules m
 
 // These application-private keys are in the upgrade store. Their namespace is
 // distinct from x/upgrade's plan, version-map and upgraded IBC state keys.
-const activationKey = "agoric/recoverylock/activation/v1"
-const policyPrefix = "agoric/recoverylock/policy/v1/"
+const activationKey = "recoverylock/activation/v1"
+const policyPrefix = "recoverylock/policy/v1/"
 
 type activationRecord struct {
 	Plan      string    `json:"plan"`
@@ -215,12 +220,16 @@ func (l *Lock) Activate(ctx sdk.Context, plan string, unbondingTime func(context
 }
 
 func (l *Lock) activate(ctx sdk.Context, files fs.FS, plan string, unbondingTime func(context.Context) (time.Duration, error)) error {
-	policy, err := configForPlan(files, plan, l.policyAddr, l.modules)
+	p, err := readPlanFile(files, plan)
 	if err != nil {
-		return fmt.Errorf("configure recovery lock for %q: %w", plan, err)
+		return fmt.Errorf("configure recovery lock for %q: %s", plan, err)
 	}
-	if policy == nil {
+	if p == nil {
 		return nil
+	}
+	policy, err := p.buildPolicy(files, l.policyAddr, l.modules)
+	if err != nil {
+		return fmt.Errorf("configure recovery lock for %q: %s", plan, err)
 	}
 	existing, err := readActivation(l.activationStore(ctx))
 	if err != nil {
@@ -234,17 +243,36 @@ func (l *Lock) activate(ctx sdk.Context, files fs.FS, plan string, unbondingTime
 	if err != nil {
 		return err
 	}
-	const margin = 7 * 24 * time.Hour
-	if record.BlockTime.IsZero() || unbonding <= 0 || unbonding > (math.MaxInt64-margin)/2 {
+	if record.BlockTime.IsZero() || unbonding <= 0 {
 		return fmt.Errorf("invalid recovery lock activation time or unbonding duration")
 	}
-	record.Expiry = record.BlockTime.Add(2*unbonding + margin)
+	delay, err := p.expiryDelay(unbonding)
+	if err != nil {
+		return err
+	}
+	record.Expiry = record.BlockTime.Add(delay)
 	if err := l.persistActivation(ctx, record, policy); err != nil {
 		return err
 	}
 	ctx.Logger().Info("recovery lock activated", "plan", plan, "height", record.Height,
 		"expiry", record.Expiry, "list_count", len(policy.listed))
 	return nil
+}
+
+// expiryDelay multiplies in integer nanoseconds using the decimal's fixed
+// precision. Round up before adding the margin so the deadline is never early.
+func (p *planConfig) expiryDelay(unbonding time.Duration) (time.Duration, error) {
+	scaled := new(big.Int).Mul(p.UnbondingFactor.BigInt(), big.NewInt(int64(unbonding)))
+	nanos, remainder := new(big.Int), new(big.Int)
+	nanos.QuoRem(scaled, sdkmath.LegacyOneDec().BigInt(), remainder)
+	if remainder.Sign() > 0 {
+		nanos.Add(nanos, big.NewInt(1))
+	}
+	nanos.Add(nanos, big.NewInt(*p.ExpiryMargin*int64(time.Second)))
+	if !nanos.IsInt64() {
+		return 0, fmt.Errorf("recovery lock expiry delay exceeds maximum duration")
+	}
+	return time.Duration(nanos.Int64()), nil
 }
 
 func readStoredPolicy(store corestore.KVStore, digest [32]byte) (storedPolicy, error) {
@@ -266,7 +294,7 @@ func (l *Lock) storedConfig(store corestore.KVStore, digest [32]byte) *config {
 	}
 	saved, err := readStoredPolicy(store, digest)
 	if err != nil {
-		panic(fmt.Errorf("read recovery lock policy: %w", err))
+		panic(fmt.Errorf("read recovery lock policy: %s", err))
 	}
 	policy := &config{recovery: saved.Recovery, listed: make(map[string]struct{}, len(saved.Listed)), payers: make(map[string]struct{}, len(saved.Payers))}
 	for _, addr := range saved.Listed {
@@ -291,7 +319,7 @@ func (l *Lock) activeConfig(ctx sdk.Context) *config {
 		store := l.activationStore(ctx)
 		record, err := readActivation(store)
 		if err != nil {
-			panic(fmt.Errorf("read recovery lock activation: %w", err))
+			panic(fmt.Errorf("read recovery lock activation: %s", err))
 		}
 		if record != nil {
 			height, blockTime := ctx.BlockHeight(), ctx.BlockTime()

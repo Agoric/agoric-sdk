@@ -420,7 +420,7 @@ func NewAgoricApp(
 		}
 		info, err := commits.GetCommitInfo(bApp.LastBlockHeight())
 		if err != nil {
-			panic(fmt.Errorf("read last commit time for recovery lock: %w", err))
+			panic(fmt.Errorf("read last commit time for recovery lock: %s", err))
 		}
 		return info.Timestamp
 	}
@@ -1192,7 +1192,7 @@ func (app *GaiaApp) InitChainer(ctx sdk.Context, req *abci.RequestInitChain) (*a
 		var err error
 		restoreRecoveryLock, err = app.recoveryLock.PrepareGenesis(ctx, recoveryGenesis)
 		if err != nil {
-			return nil, fmt.Errorf("import recovery lock genesis: %w", err)
+			return nil, fmt.Errorf("import recovery lock genesis: %s", err)
 		}
 	}
 
@@ -1208,7 +1208,7 @@ func (app *GaiaApp) InitChainer(ctx sdk.Context, req *abci.RequestInitChain) (*a
 	normalizeModuleAccount(ctx, app.AccountKeeper, vbanktypes.ReservePoolName)
 	if restoreRecoveryLock != nil {
 		if err := restoreRecoveryLock(); err != nil {
-			return nil, fmt.Errorf("import recovery lock genesis: %w", err)
+			return nil, fmt.Errorf("import recovery lock genesis: %s", err)
 		}
 	}
 

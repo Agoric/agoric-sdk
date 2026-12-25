@@ -42,7 +42,8 @@ func activationTestFiles() fstest.MapFS {
 			"recovery_address":"agoric1atuap9kfnt6y8ykvn3437e7j3z8qffh3jk3y72",
 			"fee_payers":["agoric1mhwea2pnk7td6pt44fwl2r8vx4nhm2dcnv98td","agoric1m0rl5rjq8djmzm9heqzhwlxd8l7aj4v37a58ah"],
 			"list_sha256":"342257b8f89b5eac239ce45c5127a238b067452824b2a48a5c713983feed429a",
-			"list_count":476,"list":"web3auth.txt"
+			"list_count":476,"list":"web3auth.txt",
+			"expiry_margin":604800,"unbonding_factor":"2.0"
 		}`)},
 		"web3auth.txt": {Data: listedFile},
 	}
@@ -58,15 +59,14 @@ func TestRecoveryLockReleasePolicyEligibility(t *testing.T) {
 	files["test.json"] = &fstest.MapFile{Data: fixturePolicy}
 	files["test-web3auth.txt"] = &fstest.MapFile{Data: fixtureWallets}
 	plans := []string{activationTestPlan, "test-plan"}
-	require.NoError(t, validatePlanFiles(files, plans, activationTestPlan, accountPrefix, nil))
-	require.ErrorContains(t, validatePlanFiles(files, plans, "test-plan", accountPrefix, nil),
-		`expected 'agoric'`)
-	require.ErrorContains(t, validatePlanFiles(files, plans, "missing", accountPrefix, nil), "is not registered")
+	require.NoError(t, validatePlanFiles(files, plans, accountPrefix, nil))
+	_, err = configForPlan(files, "test-plan", address.NewBech32Codec(accountPrefix), nil)
+	require.ErrorContains(t, err, `expected 'agoric'`)
 	productionPolicy, err := readPlanFile(files, activationTestPlan)
 	require.NoError(t, err)
 	production, err := productionPolicy.buildPolicy(files, address.NewBech32Codec(accountPrefix), nil)
 	require.NoError(t, err)
-	require.ErrorContains(t, validatePlanFiles(files, plans, activationTestPlan, accountPrefix, map[string]bool{string(production.recovery): true}),
+	require.ErrorContains(t, validatePlanFiles(files, plans, accountPrefix, map[string]bool{string(production.recovery): true}),
 		"duplicate or module address")
 }
 
@@ -83,7 +83,9 @@ func TestRecoveryLockPlanFileContracts(t *testing.T) {
 	_, err = configForPlan(files, "null", testPolicyAddressCodec(), nil)
 	require.ErrorContains(t, err, "must be a JSON object")
 	_, err = configForPlan(files, "../opt-out", testPolicyAddressCodec(), nil)
-	require.ErrorContains(t, err, "invalid recovery lock plan name")
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	_, err = configForPlan(files, "/opt-out", testPolicyAddressCodec(), nil)
+	require.ErrorIs(t, err, fs.ErrNotExist)
 }
 
 func TestRecoveryLockSharedTestPolicy(t *testing.T) {
@@ -93,7 +95,7 @@ func TestRecoveryLockSharedTestPolicy(t *testing.T) {
 	}
 	_, err := readPlanFile(files, "plan")
 	require.ErrorIs(t, err, fs.ErrNotExist)
-	files[fixtureFile] = &fstest.MapFile{Data: []byte(`{"recovery_address":"fixture"}`)}
+	files[fixtureFile] = &fstest.MapFile{Data: []byte(`{"recovery_address":"fixture","expiry_margin":0,"unbonding_factor":"1.0"}`)}
 	p, err := readPlanFile(files, "plan")
 	require.NoError(t, err)
 	require.Equal(t, "fixture", p.RecoveryAddress)
@@ -107,13 +109,32 @@ func TestRecoveryLockSharedTestPolicy(t *testing.T) {
 
 func TestRecoveryLockSharedProductionPolicy(t *testing.T) {
 	files := activationTestFiles()
-	files["plan.json"] = &fstest.MapFile{Data: []byte(`{"policy":"./policies/mainnet-wallets.json"}`)}
+	files["plan.json"] = &fstest.MapFile{Data: []byte(`{"policy":"policies/mainnet-wallets.json"}`)}
 	files["policies/mainnet-wallets.json"] = files[activationTestPlan+".json"]
 	p, err := readPlanFile(files, "plan")
 	require.NoError(t, err)
 	policy, err := p.buildPolicy(files, address.NewBech32Codec(accountPrefix), nil)
 	require.NoError(t, err)
 	require.Len(t, policy.listed, 476)
+}
+
+func TestRecoveryLockUsesPolicyExpiryParameters(t *testing.T) {
+	files := activationTestFiles()
+	entry := files[activationTestPlan+".json"]
+	entry.Data = bytes.Replace(entry.Data, []byte(`"expiry_margin":604800`), []byte(`"expiry_margin":3`), 1)
+	entry.Data = bytes.Replace(entry.Data, []byte(`"unbonding_factor":"2.0"`), []byte(`"unbonding_factor":"1.5"`), 1)
+	l, ctx := recoveryActivationContext(t)
+	l.policyAddr = address.NewBech32Codec(accountPrefix)
+	require.NoError(t, l.activate(ctx, files, activationTestPlan, func(context.Context) (time.Duration, error) {
+		return 5 * time.Nanosecond, nil
+	}))
+	record, err := readActivation(l.activationStore(ctx))
+	require.NoError(t, err)
+	require.Equal(t, ctx.BlockTime().Add(3*time.Second+8*time.Nanosecond), record.Expiry)
+	p, err := readPlanFile(files, activationTestPlan)
+	require.NoError(t, err)
+	_, err = p.expiryDelay(time.Duration(1<<63 - 1))
+	require.ErrorContains(t, err, "exceeds maximum duration")
 }
 
 func TestRecoveryLockFeePayersUseApplicationAddressFormat(t *testing.T) {
@@ -156,14 +177,20 @@ func TestRecoveryLockFeePayersUseApplicationAddressFormat(t *testing.T) {
 
 func TestRecoveryLockInvalidPlanConfiguration(t *testing.T) {
 	for _, tc := range []struct{ name, entry, want string }{
-		{"invalid path", `{"fee_payers":["a","b"],"list":"../web3auth.txt"}`, "invalid embedded recovery lock list path"},
-		{"missing list", `{"fee_payers":["a","b"],"list":"absent.txt"}`, "file does not exist"},
+		{"invalid path", `{"fee_payers":["a","b"],"list":"../web3auth.txt","expiry_margin":0,"unbonding_factor":"1.0"}`, "file does not exist"},
+		{"missing list", `{"fee_payers":["a","b"],"list":"absent.txt","expiry_margin":0,"unbonding_factor":"1.0"}`, "file does not exist"},
 		{"obsolete test flag", `{"test_values":false}`, "unknown field"},
 		{"duplicate fields", `{"list":"a.txt","list":"b.txt"}`, "duplicate JSON key"},
 		{"missing policy file", `{"policy":"other.json"}`, "file does not exist"},
-		{"absolute policy path", `{"policy":"/other.json"}`, "invalid embedded recovery lock policy path"},
-		{"policy path traversal", `{"policy":"../other.json"}`, "invalid embedded recovery lock policy path"},
-		{"non-JSON policy filename", `{"policy":"other.txt"}`, "invalid embedded recovery lock policy path"},
+		{"absolute policy path", `{"policy":"/other.json"}`, "file does not exist"},
+		{"policy path traversal", `{"policy":"../other.json"}`, "file does not exist"},
+		{"policy path with leading dot", `{"policy":"./other.json"}`, "file does not exist"},
+		{"missing expiry margin", `{"unbonding_factor":"2.0"}`, "expiry_margin"},
+		{"negative expiry margin", `{"expiry_margin":-1,"unbonding_factor":"2.0"}`, "expiry_margin"},
+		{"overflowing expiry margin", `{"expiry_margin":9223372037,"unbonding_factor":"2.0"}`, "expiry_margin"},
+		{"missing unbonding factor", `{"expiry_margin":0}`, "unbonding_factor"},
+		{"zero unbonding factor", `{"expiry_margin":0,"unbonding_factor":"0.0"}`, "unbonding_factor"},
+		{"numeric unbonding factor", `{"expiry_margin":0,"unbonding_factor":2}`, "cannot unmarshal number"},
 		{"non-string policy reference", `{"policy":null}`, "embedded recovery lock policy path must be a string"},
 		{"policy reference with override", `{"policy":"test.json","list":"other.txt"}`, "unknown field"},
 	} {

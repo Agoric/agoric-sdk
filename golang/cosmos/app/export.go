@@ -36,7 +36,7 @@ func (app *GaiaApp) ExportAppStateAndValidators(
 	}
 	recoveryGenesis, err := app.recoveryLock.ExportGenesis(ctx)
 	if err != nil {
-		return servertypes.ExportedApp{}, fmt.Errorf("export recovery lock genesis: %w", err)
+		return servertypes.ExportedApp{}, fmt.Errorf("export recovery lock genesis: %s", err)
 	}
 	if recoveryGenesis != nil {
 		genState[recoverylock.GenesisKey] = recoveryGenesis

@@ -4,6 +4,8 @@ import (
 	"os"
 	"testing"
 
+	"github.com/cosmos/cosmos-sdk/codec/address"
+
 	"github.com/Agoric/agoric-sdk/golang/cosmos/agoric"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/app/recoverylock"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/vm"
@@ -75,5 +77,12 @@ func TestRecoveryLockPlanFiles(t *testing.T) {
 	}
 	config := sdk.NewConfig()
 	agoric.SetAgoricConfig(config)
-	require.NoError(t, recoverylock.ValidatePlanFiles(upgradeNamesOfThisVersion, productionPlan, config.GetBech32AccountAddrPrefix(), recoveryLockModuleAddresses()))
+	accountHRP := config.GetBech32AccountAddrPrefix()
+	modules := recoveryLockModuleAddresses()
+	if productionPlan != "" {
+		require.Contains(t, upgradeNamesOfThisVersion, productionPlan, "production upgrade plan must be registered")
+		require.NoError(t, recoverylock.ValidatePlanFile(productionPlan, address.NewBech32Codec(accountHRP), modules),
+			"production recovery lock plan %q", productionPlan)
+	}
+	require.NoError(t, recoverylock.ValidatePlanFiles(upgradeNamesOfThisVersion, accountHRP, modules))
 }

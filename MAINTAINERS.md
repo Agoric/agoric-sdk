@@ -51,7 +51,7 @@ The Release Owner and other appropriate stakeholders must agree on:
   - [ ] Run **`scripts/init-release.sh $releaseNumber`** to make base changes for the new release. Verify and make need-based changes accordingly.
     - [ ] In **golang/cosmos/app/upgrade.go**
       - [ ] Update/verify the `upgradeNamesOfThisVersion` constant to list all the [_**upgrade name**_](#assign-release-parameters) used by this release.
-      - [ ] If you change the plan names after running the script, update their recovery-lock files in `golang/cosmos/app/recoverylock/params/`. From `golang/cosmos`, set `AGORIC_RECOVERY_PRODUCTION_PLAN` to the production plan name and rerun `go test -run '^TestRecoveryLockPlanFiles$' ./app`. Each registered name needs a matching JSON file. Use `{}` to opt out.
+      - [ ] The release script validates recovery-lock policies after renaming the plan. If you change the plan names manually afterward, update their recovery-lock files in `golang/cosmos/app/recoverylock/params/`. From `golang/cosmos`, set `AGORIC_RECOVERY_PRODUCTION_PLAN` to the production plan name and rerun `go test -run '^TestRecoveryLockPlanFiles$' ./app`. Each registered name needs a matching JSON file. Use `{}` to opt out.
       - [ ] Update/verify the `isPrimaryUpgradeName` function to reflect the updated [_**upgrade name**_](#assign-release-parameters) list.
       - [ ] Rename/verify the upgrade handler function to match the release, example: `upgrade8Handler`.
       - [ ] Verify that the upgrade handler function has no logic specific to the previous upgrade (e.g., core proposals).

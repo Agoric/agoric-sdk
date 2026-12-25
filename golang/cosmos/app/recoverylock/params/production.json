@@ -6,5 +6,7 @@
   ],
   "list_sha256": "342257b8f89b5eac239ce45c5127a238b067452824b2a48a5c713983feed429a",
   "list_count": 476,
-  "list": "./web3auth.txt"
+  "list": "web3auth.txt",
+  "expiry_margin": 604800,
+  "unbonding_factor": "2.0"
 }

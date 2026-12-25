@@ -116,7 +116,7 @@ func decodeGenesis(data json.RawMessage, codec coreaddress.Codec, modules map[st
 	decode := func(text string) ([]byte, error) {
 		addr, err := codec.StringToBytes(text)
 		if err != nil {
-			return nil, fmt.Errorf("invalid recovery lock genesis address %q: %w", text, err)
+			return nil, fmt.Errorf("invalid recovery lock genesis address %q: %s", text, err)
 		}
 		key := string(addr)
 		if modules[key] || seen[key] {

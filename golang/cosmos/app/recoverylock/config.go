@@ -60,7 +60,7 @@ func buildPolicy(recovery string, payers []string, digest string, count int, ac 
 	decode := func(s string) ([]byte, error) {
 		raw, err := ac.StringToBytes(s)
 		if err != nil {
-			return nil, fmt.Errorf("invalid recovery lock address %q: %w", s, err)
+			return nil, fmt.Errorf("invalid recovery lock address %q: %s", s, err)
 		}
 		key := string(raw)
 		if seen[key] || modules[key] {
