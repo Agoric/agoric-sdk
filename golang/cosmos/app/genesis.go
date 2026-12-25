@@ -3,8 +3,14 @@ package gaia
 import (
 	"encoding/json"
 
+	coreaddress "cosmossdk.io/core/address"
+
 	"github.com/cosmos/cosmos-sdk/codec"
+	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/cosmos-sdk/types/module"
+	authcodec "github.com/cosmos/cosmos-sdk/x/auth/codec"
+
+	"github.com/Agoric/agoric-sdk/golang/cosmos/app/recoverylock"
 )
 
 // The genesis state of the blockchain is represented here as a map of raw json
@@ -23,4 +29,14 @@ func NewDefaultGenesisState(appCodec codec.Codec, basicManager module.BasicManag
 
 func (app *GaiaApp) DefaultGenesis() GenesisState {
 	return NewDefaultGenesisState(app.appCodec, app.BasicModuleManager)
+}
+
+func accountAddressCodec() coreaddress.Codec {
+	return authcodec.NewBech32Codec(sdk.GetConfig().GetBech32AccountAddrPrefix())
+}
+
+// ValidateRecoveryLockGenesis checks the optional app-owned recovery section.
+func ValidateRecoveryLockGenesis(data json.RawMessage) error {
+	codec := recoverylock.PolicyAddressCodec(accountAddressCodec(), sdk.GetConfig().GetBech32AccountAddrPrefix())
+	return recoverylock.ValidateGenesis(data, codec, recoveryLockModuleAddresses())
 }

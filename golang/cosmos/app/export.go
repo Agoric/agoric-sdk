@@ -12,6 +12,8 @@ import (
 	slashingtypes "github.com/cosmos/cosmos-sdk/x/slashing/types"
 	"github.com/cosmos/cosmos-sdk/x/staking"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
+
+	"github.com/Agoric/agoric-sdk/golang/cosmos/app/recoverylock"
 )
 
 // ExportAppStateAndValidators exports the state of the application for a genesis
@@ -31,6 +33,13 @@ func (app *GaiaApp) ExportAppStateAndValidators(
 	genState, err := app.ModuleManager.ExportGenesis(ctx, app.appCodec)
 	if err != nil {
 		return servertypes.ExportedApp{}, err
+	}
+	recoveryGenesis, err := app.recoveryLock.ExportGenesis(ctx)
+	if err != nil {
+		return servertypes.ExportedApp{}, fmt.Errorf("export recovery lock genesis: %s", err)
+	}
+	if recoveryGenesis != nil {
+		genState[recoverylock.GenesisKey] = recoveryGenesis
 	}
 
 	appState, err := json.MarshalIndent(genState, "", "  ")
