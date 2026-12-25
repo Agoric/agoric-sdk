@@ -33,14 +33,15 @@ var _ stakingtypes.StakingHooks = StakingHooks{}
 
 func (h StakingHooks) reset(ctx context.Context, del sdk.AccAddress) error {
 	sctx := sdk.UnwrapSDKContext(ctx)
-	if !h.L.active(sctx) || !h.L.cfg.isListed(del) {
+	policy := h.L.activeConfig(sctx)
+	if policy == nil || !policy.isListed(del) {
 		return nil
 	}
 	w, err := h.D.GetDelegatorWithdrawAddr(ctx, del)
 	if err != nil {
 		return err
 	}
-	if bytes.Equal(w, del) || h.L.cfg.isRecovery(w) {
+	if bytes.Equal(w, del) || policy.isRecovery(w) {
 		return nil
 	}
 	return h.D.DeleteDelegatorWithdrawAddr(ctx, del, w)

@@ -3,8 +3,10 @@ package gaia
 import (
 	"testing"
 
+	"github.com/Agoric/agoric-sdk/golang/cosmos/app/recoverylock"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/vm"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestBuildProposalSteps(t *testing.T) {
@@ -60,4 +62,9 @@ func TestBuildProposalSteps(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Run against the actual registry, including after init-release renames plans.
+func TestRecoveryLockPlanFiles(t *testing.T) {
+	require.NoError(t, recoverylock.ValidatePlanFiles(upgradeNamesOfThisVersion))
 }

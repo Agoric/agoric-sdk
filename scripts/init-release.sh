@@ -25,6 +25,15 @@ fi
 
 APP_FILE=golang/cosmos/app/app.go
 UPGRADE_FILE=golang/cosmos/app/upgrade.go
+RECOVERY_PARAMS_DIR=golang/cosmos/app/recoverylock/params
+PRIMARY_PLAN="agoric-upgrade-${NEXT_RELEASE}"
+UNRELEASED_POLICY="${RECOVERY_PARAMS_DIR}/UNRELEASED_main.json"
+RELEASE_POLICY="${RECOVERY_PARAMS_DIR}/${PRIMARY_PLAN}.json"
+
+if [[ -e "$UNRELEASED_POLICY" && -e "$RELEASE_POLICY" ]]; then
+  echo "Error: Both $UNRELEASED_POLICY and $RELEASE_POLICY exist" >&2
+  exit 1
+fi
 
 # Rename unreleasedUpgradeHandler instances
 sedi -e "s/unreleasedUpgradeHandler/upgrade${NEXT_RELEASE}Handler/g" \
@@ -35,13 +44,15 @@ sedi -e "s/unreleasedUpgradeHandler/upgrade${NEXT_RELEASE}Handler/g" \
 echo "Renamed unreleasedUpgradeHandler for release u${NEXT_RELEASE}"
 
 # Rename cosmos-sdk upgrade names
-sedi '/^var upgradeNamesOfThisVersion = \[\]string{/,/^}/ c\var upgradeNamesOfThisVersion = []string{\
+sedi '/^var upgradeNamesOfThisVersion = \[\]string{/,/^}/ c\
+var upgradeNamesOfThisVersion = []string{\
     "agoric-upgrade-'"${NEXT_RELEASE}"'",\
 }' ${UPGRADE_FILE}
 echo "Updated cosmos-sdk upgrade names"
 
 # Rename primary upgrade names
-sedi '/^func isPrimaryUpgradeName(name string) bool {/,/^}/ c\func isPrimaryUpgradeName(name string) bool {\
+sedi '/^func isPrimaryUpgradeName(name string) bool {/,/^}/ c\
+func isPrimaryUpgradeName(name string) bool {\
   if name == "" {\
       // An empty upgrade name can happen if there are no upgrade in progress\
       return false\
@@ -56,7 +67,13 @@ sedi '/^func isPrimaryUpgradeName(name string) bool {/,/^}/ c\func isPrimaryUpgr
 echo "Updated primary upgrade names"
 
 # when done, format the files
-go fmt ${APP_FILE} ${UPGRADE_FILE}
+gofmt -w "$APP_FILE" "$UPGRADE_FILE"
+
+# The release registry above replaces the unreleased variants with one primary plan.
+if [[ -e "$UNRELEASED_POLICY" ]]; then
+  mv "$UNRELEASED_POLICY" "$RELEASE_POLICY"
+fi
+(cd golang/cosmos && go test -mod=readonly -run '^TestRecoveryLockPlanFiles$' -count=1 ./app)
 
 # Rename upgrade-next to a:upgrade-${NEXT_RELEASE}
 if [ -d "a3p-integration/proposals/n:upgrade-next" ]; then

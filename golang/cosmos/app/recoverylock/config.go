@@ -3,7 +3,7 @@ package recoverylock
 import (
 	"bytes"
 	"crypto/sha256"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -20,11 +20,13 @@ const (
 	expiryMargin     = 7 * 24 * 3600
 )
 
-//go:embed listed.txt
-var listedFile []byte
+//go:embed params
+var assets embed.FS
 
-//go:embed params.json
-var paramsFile []byte
+var (
+	listedFile, _ = assets.ReadFile("params/web3auth.txt")
+	paramsFile, _ = assets.ReadFile("params/legacy.json")
+)
 
 type placeholderFieldError string
 
@@ -131,18 +133,25 @@ func buildConfig(p params, listed []byte, modules map[string]bool) (*config, err
 	} else if err := validateProductionParams(p); err != nil {
 		return nil, err
 	}
-	if got := fmt.Sprintf("%x", sha256.Sum256(listed)); got != p.ListSHA256 {
+	cfg, err := buildPolicy(p.RecoveryAddress, p.FeePayers, p.ListSHA256, p.ListCount, p.TestValues, listed, modules)
+	if err != nil {
+		return nil, err
+	}
+	cfg.height, cfg.expiry = p.ActivationHeight, p.ExpiryTime
+	return cfg, nil
+}
+
+func buildPolicy(recovery string, payers []string, digest string, count int, isTest bool, listed []byte, modules map[string]bool) (*config, error) {
+	if got := fmt.Sprintf("%x", sha256.Sum256(listed)); got != digest {
 		return nil, fmt.Errorf("recovery lock list digest mismatch")
 	}
 	lines := strings.Split(strings.TrimSuffix(string(listed), "\n"), "\n")
-	if p.ListCount <= 0 || len(lines) != p.ListCount {
+	if count <= 0 || len(lines) != count {
 		return nil, fmt.Errorf("recovery lock list count mismatch")
 	}
 	c := &config{
 		listed: make(map[string]struct{}, len(lines)),
-		payers: make(map[string]struct{}, len(p.FeePayers)),
-		height: p.ActivationHeight,
-		expiry: p.ExpiryTime,
+		payers: make(map[string]struct{}, len(payers)),
 	}
 	seen := make(map[string]bool, len(lines))
 	ac := address.NewBech32Codec(accountPrefix)
@@ -152,17 +161,17 @@ func buildConfig(p params, listed []byte, modules map[string]bool) (*config, err
 			return nil, fmt.Errorf("invalid recovery lock address %q", s)
 		}
 		key := string(raw)
-		if seen[key] || modules[key] || (!p.TestValues && knownTestAddress(s, raw)) {
+		if seen[key] || modules[key] || (!isTest && knownTestAddress(s, raw)) {
 			return nil, fmt.Errorf("duplicate, module or test address in recovery lock: %q", s)
 		}
 		seen[key] = true
 		return raw, nil
 	}
 	var err error
-	if c.recovery, err = decode(p.RecoveryAddress); err != nil {
+	if c.recovery, err = decode(recovery); err != nil {
 		return nil, err
 	}
-	for _, s := range p.FeePayers {
+	for _, s := range payers {
 		b, err := decode(s)
 		if err != nil {
 			return nil, err
@@ -213,6 +222,9 @@ func knownTestAddress(s string, raw []byte) bool {
 }
 
 var knownTestWallets = map[string]struct{}{
+	"agoric1mjnrjnc2pekty6zga7lvvsu45r90n9w25d2zwr": {},
+	"agoric1n40n64m9t2q7jzyl4gfq82pk4p857c2pyccymv": {},
+	"agoric1f99easx8fkwyj4jhu56merk7c0cqv4g8cmmqdv": {},
 	"agoric14a2cwlzs3xhkaysy6j98yp2c6fgnr8wxwtd4vy": {},
 	"agoric19pl7sv85wc6hhrn9rtgu3p96yczdwft5yhn757": {},
 	"agoric1j03vl40hflp3vqnww596qt0vxp9arzzwh9s67u": {},
@@ -223,11 +235,15 @@ var knownTestWallets = map[string]struct{}{
 
 func mustConfig(chainID string, modules map[string]bool, logger log.Logger) *config {
 	cfg, err := configForChain(chainID, paramsFile, listedFile, modules)
+	if _, unset := err.(placeholderFieldError); unset {
+		// Fresh deployments have no previously configured window to migrate.
+		err = nil
+	}
 	if err != nil {
 		panic(fmt.Sprintf("recovery lock config for chain %q: %v", chainID, err))
 	}
 	if cfg == nil {
-		logger.Info("recovery lock inactive", "chain_id", chainID)
+		logger.Info("no legacy recovery lock window configured", "chain_id", chainID)
 	} else {
 		mode := "production"
 		if chainID != mainnetChainID {

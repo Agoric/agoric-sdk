@@ -120,14 +120,12 @@ func TestRecoveryLockManifestRejectsInvalidJSON(t *testing.T) {
 	require.ErrorContains(t, err, "trailing data")
 }
 
-func TestRecoveryLockEmbeddedPlaceholderStartup(t *testing.T) {
+func TestRecoveryLockLegacyPlaceholderLeavesFreshChainsInactive(t *testing.T) {
 	var output bytes.Buffer
 	logger := log.NewLogger(&output)
 	require.Nil(t, mustConfig("agoric-local", nil, logger))
-	require.Contains(t, output.String(), "recovery lock inactive")
-	require.PanicsWithValue(t, `recovery lock config for chain "agoric-3": recovery lock field "activation_height" is SET_BEFORE_TAG`, func() {
-		mustConfig(mainnetChainID, nil, logger)
-	})
+	require.Nil(t, mustConfig(mainnetChainID, nil, logger))
+	require.Contains(t, output.String(), "no legacy recovery lock window configured")
 }
 
 func TestRecoveryLockTestManifestChainPolicy(t *testing.T) {

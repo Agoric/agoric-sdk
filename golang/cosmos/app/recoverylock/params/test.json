@@ -1,0 +1,10 @@
+{
+  "test_values": true,
+  "list": "./test-web3auth.txt",
+  "list_sha256": "2f62515bb372bde8c861970f28adf177ae25df2844acda08985f079db40f0d91",
+  "list_count": 1,
+  "recovery_address": "agoric1n40n64m9t2q7jzyl4gfq82pk4p857c2pyccymv",
+  "fee_payers": [
+    "agoric1f99easx8fkwyj4jhu56merk7c0cqv4g8cmmqdv"
+  ]
+}

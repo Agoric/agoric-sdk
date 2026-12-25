@@ -1,0 +1,7 @@
+# Recovery lock inputs
+
+Each registered software-upgrade plan requires an embedded `<PLAN>.json` file. A file containing `{}` leaves the current lock state alone. A missing or invalid file fails validation. Release tagging identifies the upgrade version and environment variant in the plan name. List paths are relative to this directory. The existing guards allow production values only on `agoric-3` and require the `recoverylock_test` build tag on a non-mainnet chain for test values. The synthetic files contain fixtures, so a live rehearsal needs appropriate test-policy inputs. `scripts/init-release.sh` renames the production plan file and checks the embedded files against the renamed registry.
+
+A plan can reference any embedded JSON file under this directory with `{"policy":"path/to/policy.json"}`. The reference must be the entire plan object, and its target must contain a full policy. The existing references use `production.json` with `web3auth.txt` and `test.json` with `test-web3auth.txt`. The policy's `test_values` field determines which guards apply.
+
+Keep `legacy.json` with the placeholder schedule for a fresh deployment. When upgrading a chain that already runs the old height-based lock, carry over the deployed manifest and save its matching wallet list as `web3auth.txt`. The old binary kept that policy in embedded files, so the chain store cannot supply its original expiry. The opted-in upgrade will persist the legacy policy and deadline if that window is still active.

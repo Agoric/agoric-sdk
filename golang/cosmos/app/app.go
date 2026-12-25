@@ -415,8 +415,24 @@ func NewAgoricApp(
 	for _, name := range slices.Sorted(maps.Keys(maccPerms)) {
 		moduleAddresses[string(authtypes.NewModuleAddress(name))] = true
 	}
+	lastBlockTime := func() time.Time {
+		// BaseApp's first CheckTx context after restart has an empty header.
+		// Recover the consensus time from the persisted commit metadata.
+		commits, ok := bApp.CommitMultiStore().(interface {
+			GetCommitInfo(int64) (*storetypes.CommitInfo, error)
+		})
+		if !ok {
+			return time.Time{}
+		}
+		info, err := commits.GetCommitInfo(bApp.LastBlockHeight())
+		if err != nil {
+			panic(fmt.Errorf("read last commit time for recovery lock: %w", err))
+		}
+		return info.Timestamp
+	}
 	app.recoveryLock = recoverylock.New(bApp.ChainID(), moduleAddresses, bApp.Logger(), appCodec,
-		app.AccountKeeper.AddressCodec(), &app.DistrKeeper, &app.SwingSetKeeper, bApp.LastBlockHeight)
+		app.AccountKeeper.AddressCodec(), &app.DistrKeeper, &app.SwingSetKeeper, bApp.LastBlockHeight, lastBlockTime,
+		runtime.NewKVStoreService(keys[upgradetypes.StoreKey]))
 	app.BankKeeper.AppendSendRestriction(app.recoveryLock.SendRestriction)
 	lockRouter := recoverylock.Router{Inner: app.MsgServiceRouter(), L: app.recoveryLock}
 
