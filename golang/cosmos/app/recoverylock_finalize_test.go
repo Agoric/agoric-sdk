@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"cosmossdk.io/core/header"
 	"cosmossdk.io/log"
 	upgradetypes "cosmossdk.io/x/upgrade/types"
 	abci "github.com/cometbft/cometbft/abci/types"
@@ -21,6 +22,7 @@ import (
 	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
 	simtestutil "github.com/cosmos/cosmos-sdk/testutil/sims"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	"github.com/cosmos/cosmos-sdk/types/module"
 	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
@@ -190,13 +192,19 @@ func TestRecoveryLockMalformedFeeGranterModes(t *testing.T) {
 
 // The upgrade runs in the pre-block phase, before any of its transactions.
 func TestRecoveryLockActivatesInUpgradeBlock(t *testing.T) {
-	const name = "UNRELEASED_BASIC"
-	if !isUpgradeNameOfThisVersion(name) {
-		t.Skip("requires the unreleased synthetic upgrade plan")
-	}
+	const name = "RECOVERY_LOCK_TEST"
 	f, recipient, block, db := newRecoveryBlockFixture(t)
 	app := f.app
 	plan := upgradetypes.Plan{Name: name, Height: block.Height + 1}
+	app.UpgradeKeeper.SetUpgradeHandler(name, makeUnreleasedUpgradeHandler(app, name))
+
+	// The fixture applies a follow-up upgrade, after the release's primary upgrade.
+	priorPlan := upgradetypes.Plan{Name: upgradeNamesOfThisVersion[0], Height: block.Height - 1}
+	app.UpgradeKeeper.SetUpgradeHandler(priorPlan.Name, func(_ context.Context, _ upgradetypes.Plan, versions module.VersionMap) (module.VersionMap, error) {
+		return versions, nil
+	})
+	priorCtx := f.ctx.WithHeaderInfo(header.Info{Height: priorPlan.Height})
+	require.NoError(t, app.UpgradeKeeper.ApplyUpgrade(priorCtx, priorPlan))
 
 	queues := []string{swingsetkeeper.StoragePathHighPriorityQueue, swingsetkeeper.StoragePathActionQueue}
 	restricted := fmt.Sprintf(`{"action":{"type":"WALLET_ACTION","owner":%q}}`, f.listed.addr.String())

@@ -1,6 +1,7 @@
 package gaia
 
 import (
+	"os"
 	"testing"
 
 	"github.com/Agoric/agoric-sdk/golang/cosmos/app/recoverylock"
@@ -66,5 +67,9 @@ func TestBuildProposalSteps(t *testing.T) {
 
 // Run against the actual registry, including after init-release renames plans.
 func TestRecoveryLockPlanFiles(t *testing.T) {
-	require.NoError(t, recoverylock.ValidatePlanFiles(upgradeNamesOfThisVersion))
+	productionPlan := os.Getenv("AGORIC_RECOVERY_PRODUCTION_PLAN")
+	if productionPlan == "" && isUpgradeNameOfThisVersion("UNRELEASED_main") {
+		productionPlan = "UNRELEASED_main"
+	}
+	require.NoError(t, recoverylock.ValidatePlanFiles(upgradeNamesOfThisVersion, productionPlan, recoveryLockModuleAddresses()))
 }

@@ -19,7 +19,6 @@ import (
 )
 
 type planConfig struct {
-	TestValues      *bool    `json:"test_values"`
 	List            string   `json:"list"`
 	ListSHA256      string   `json:"list_sha256"`
 	ListCount       int      `json:"list_count"`
@@ -27,16 +26,28 @@ type planConfig struct {
 	FeePayers       []string `json:"fee_payers"`
 }
 
-// ValidatePlanFiles checks the embedded policies for all registered plans.
-func ValidatePlanFiles(plans []string) error {
+// ValidatePlanFiles checks the embedded policies and the designated production plan for release.
+func ValidatePlanFiles(plans []string, productionPlan string, modules map[string]bool) error {
 	files, err := fs.Sub(assets, "params")
 	if err != nil {
 		return err
 	}
+	return validatePlanFiles(files, plans, productionPlan, modules)
+}
+
+func validatePlanFiles(files fs.FS, plans []string, productionPlan string, modules map[string]bool) error {
+	if productionPlan != "" && !slices.Contains(plans, productionPlan) {
+		return fmt.Errorf("production upgrade plan %q is not registered", productionPlan)
+	}
 	for _, plan := range plans {
 		p, err := readPlanFile(files, plan)
 		if err == nil && p != nil {
-			_, err = p.buildPolicy(files, nil)
+			prefix := accountPrefix
+			// Release validation checks both policy kinds independently of the build tag.
+			if plan != productionPlan && strings.HasPrefix(strings.ToLower(p.RecoveryAddress), testAccountPrefix+"1") {
+				prefix = testAccountPrefix
+			}
+			_, err = p.buildPolicy(files, prefix, modules)
 		}
 		if err != nil {
 			return fmt.Errorf("recovery lock plan %q: %w", plan, err)
@@ -47,7 +58,7 @@ func ValidatePlanFiles(plans []string) error {
 
 func readPlanFile(files fs.FS, plan string) (*planConfig, error) {
 	filename := plan + ".json"
-	if !fs.ValidPath(plan) || plan == "." || strings.ContainsAny(plan, `/\`) || filename == "legacy.json" {
+	if !fs.ValidPath(plan) || plan == "." || strings.ContainsAny(plan, `/\`) {
 		return nil, fmt.Errorf("invalid recovery lock plan name %q", plan)
 	}
 	entry, err := fs.ReadFile(files, filename)
@@ -80,8 +91,12 @@ func readPlanFile(files fs.FS, plan string) (*planConfig, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, err := strictJSON(entry); err != nil {
+		value, err := strictJSON(entry)
+		if err != nil {
 			return nil, fmt.Errorf("%s: %w", policyFile, err)
+		}
+		if fields, ok := value.(map[string]any); !ok || len(fields) == 0 {
+			return nil, fmt.Errorf("%s: referenced recovery lock policy must be a nonempty JSON object", policyFile)
 		}
 	}
 
@@ -91,34 +106,20 @@ func readPlanFile(files fs.FS, plan string) (*planConfig, error) {
 	if err := decoder.Decode(&p); err != nil {
 		return nil, err
 	}
-	if p.TestValues == nil {
-		return nil, fmt.Errorf("missing recovery lock test_values")
-	}
 	return &p, nil
 }
 
-func configForPlan(files fs.FS, plan, chainID string, modules map[string]bool) (*config, error) {
+func configForPlan(files fs.FS, plan string, modules map[string]bool) (*config, error) {
 	p, err := readPlanFile(files, plan)
 	if err != nil || p == nil {
 		return nil, err
 	}
-	switch {
-	case *p.TestValues && chainID == mainnetChainID:
-		return nil, fmt.Errorf("mainnet requires production recovery lock values")
-	case *p.TestValues && !testBuild:
-		return nil, fmt.Errorf("test values require the recoverylock_test tag")
-	case !*p.TestValues && chainID != mainnetChainID:
-		return nil, fmt.Errorf("production recovery lock values require mainnet")
-	}
-	return p.buildPolicy(files, modules)
+	return p.buildPolicy(files, policyAddressPrefix, modules)
 }
 
-func (p *planConfig) buildPolicy(files fs.FS, modules map[string]bool) (*config, error) {
-	switch {
-	case *p.TestValues && (len(p.FeePayers) < 1 || len(p.FeePayers) > 16):
-		return nil, fmt.Errorf("recovery lock needs 1 to 16 test fee payers")
-	case !*p.TestValues && len(p.FeePayers) != 2:
-		return nil, fmt.Errorf("recovery lock needs two fee payers")
+func (p *planConfig) buildPolicy(files fs.FS, prefix string, modules map[string]bool) (*config, error) {
+	if len(p.FeePayers) < 1 || len(p.FeePayers) > 16 {
+		return nil, fmt.Errorf("recovery lock needs 1 to 16 fee payers")
 	}
 	path := strings.TrimPrefix(p.List, "./")
 	if path == "." || !fs.ValidPath(path) {
@@ -128,7 +129,7 @@ func (p *planConfig) buildPolicy(files fs.FS, modules map[string]bool) (*config,
 	if err != nil {
 		return nil, err
 	}
-	return buildPolicy(p.RecoveryAddress, p.FeePayers, p.ListSHA256, p.ListCount, *p.TestValues, list, modules)
+	return buildPolicy(p.RecoveryAddress, p.FeePayers, p.ListSHA256, p.ListCount, prefix, list, modules)
 }
 
 // These application-private keys are in the upgrade store. Their namespace is
@@ -207,7 +208,7 @@ func (l *Lock) Activate(ctx sdk.Context, plan string, unbondingTime func(context
 }
 
 func (l *Lock) activate(ctx sdk.Context, files fs.FS, plan string, unbondingTime func(context.Context) (time.Duration, error)) error {
-	policy, err := configForPlan(files, plan, ctx.ChainID(), l.modules)
+	policy, err := configForPlan(files, plan, l.modules)
 	if err != nil {
 		return fmt.Errorf("configure recovery lock for %q: %w", plan, err)
 	}
@@ -222,22 +223,15 @@ func (l *Lock) activate(ctx sdk.Context, files fs.FS, plan string, unbondingTime
 		return nil
 	}
 	record := activationRecord{Plan: plan, Height: ctx.BlockHeight(), BlockTime: ctx.BlockTime().UTC()}
-	if existing == nil && l.legacyActive(ctx) {
-		// The legacy window lived in the old binary. Carry forward its policy
-		// and deadline when an operator supplies that deployed manifest.
-		policy = l.cfg
-		record.Expiry = time.Unix(l.cfg.expiry, 0).UTC()
-	} else {
-		unbonding, err := unbondingTime(ctx)
-		if err != nil {
-			return err
-		}
-		margin := time.Duration(expiryMargin) * time.Second
-		if record.BlockTime.IsZero() || unbonding <= 0 || unbonding > (math.MaxInt64-margin)/2 {
-			return fmt.Errorf("invalid recovery lock activation time or unbonding duration")
-		}
-		record.Expiry = record.BlockTime.Add(2*unbonding + margin)
+	unbonding, err := unbondingTime(ctx)
+	if err != nil {
+		return err
 	}
+	const margin = 7 * 24 * time.Hour
+	if record.BlockTime.IsZero() || unbonding <= 0 || unbonding > (math.MaxInt64-margin)/2 {
+		return fmt.Errorf("invalid recovery lock activation time or unbonding duration")
+	}
+	record.Expiry = record.BlockTime.Add(2*unbonding + margin)
 	if err := l.persistActivation(ctx, record, policy); err != nil {
 		return err
 	}
@@ -296,8 +290,5 @@ func (l *Lock) activeConfig(ctx sdk.Context) *config {
 			return nil
 		}
 	}
-	if l.legacyActive(ctx) {
-		return l.cfg
-	}
-	return nil
+	return l.testPolicy(ctx)
 }

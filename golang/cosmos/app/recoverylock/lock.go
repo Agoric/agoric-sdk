@@ -11,7 +11,6 @@ import (
 	"cosmossdk.io/core/address"
 	corestore "cosmossdk.io/core/store"
 	errorsmod "cosmossdk.io/errors"
-	"cosmossdk.io/log"
 	"github.com/cosmos/cosmos-sdk/codec"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
@@ -27,11 +26,10 @@ import (
 var ErrLocked = errorsmod.Register("recoverylock", 1, "recovery lock")
 
 type Lock struct {
-	store      corestore.KVStoreService
-	modules    map[string]bool
-	policies   sync.Map
-	cfg        *config
-	chainID    string
+	store    corestore.KVStoreService
+	modules  map[string]bool
+	policies sync.Map
+	testConfig
 	cdc        codec.Codec
 	addr       address.Codec
 	distr      WithdrawAddrKeeper
@@ -40,27 +38,11 @@ type Lock struct {
 	lastTime   func() time.Time
 }
 
-func New(chainID string, modules map[string]bool, logger log.Logger, cdc codec.Codec, addr address.Codec, distr WithdrawAddrKeeper, bundles BundleReader, lastHeight func() int64, lastTime func() time.Time, store corestore.KVStoreService) *Lock {
+func New(modules map[string]bool, cdc codec.Codec, addr address.Codec, distr WithdrawAddrKeeper, bundles BundleReader, lastHeight func() int64, lastTime func() time.Time, store corestore.KVStoreService) *Lock {
 	return &Lock{
 		store: store, modules: modules,
-		cfg: mustConfig(chainID, modules, logger), chainID: chainID,
 		cdc: cdc, addr: addr, distr: distr, bundles: bundles, lastHeight: lastHeight, lastTime: lastTime,
 	}
-}
-
-func (l *Lock) legacyActive(ctx sdk.Context) bool {
-	if l == nil || l.cfg == nil {
-		return false
-	}
-	height := ctx.BlockHeight()
-	if ctx.IsCheckTx() || ctx.IsReCheckTx() {
-		if height == 0 && l.lastHeight != nil {
-			height = l.lastHeight()
-		}
-		height++
-	}
-	return height >= l.cfg.height &&
-		(ctx.BlockTime().IsZero() || ctx.BlockTime().Unix() < l.cfg.expiry)
 }
 
 func (l *Lock) checkRule(ctx sdk.Context, policy *config, msg sdk.Msg, signer []byte) error {

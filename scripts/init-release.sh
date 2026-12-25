@@ -73,7 +73,7 @@ gofmt -w "$APP_FILE" "$UPGRADE_FILE"
 if [[ -e "$UNRELEASED_POLICY" ]]; then
   mv "$UNRELEASED_POLICY" "$RELEASE_POLICY"
 fi
-(cd golang/cosmos && go test -mod=readonly -run '^TestRecoveryLockPlanFiles$' -count=1 ./app)
+(cd golang/cosmos && AGORIC_RECOVERY_PRODUCTION_PLAN="$PRIMARY_PLAN" go test -mod=readonly -run '^TestRecoveryLockPlanFiles$' -count=1 ./app)
 
 # Rename upgrade-next to a:upgrade-${NEXT_RELEASE}
 if [ -d "a3p-integration/proposals/n:upgrade-next" ]; then

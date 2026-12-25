@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"io"
 	stdlog "log"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime/debug"
-	"slices"
 	"time"
 
 	autocliv1 "cosmossdk.io/api/cosmos/autocli/v1"
@@ -411,10 +409,6 @@ func NewAgoricApp(
 		bApp.Logger(),
 	)
 
-	moduleAddresses := make(map[string]bool, len(maccPerms))
-	for _, name := range slices.Sorted(maps.Keys(maccPerms)) {
-		moduleAddresses[string(authtypes.NewModuleAddress(name))] = true
-	}
 	lastBlockTime := func() time.Time {
 		// BaseApp's first CheckTx context after restart has an empty header.
 		// Recover the consensus time from the persisted commit metadata.
@@ -430,7 +424,7 @@ func NewAgoricApp(
 		}
 		return info.Timestamp
 	}
-	app.recoveryLock = recoverylock.New(bApp.ChainID(), moduleAddresses, bApp.Logger(), appCodec,
+	app.recoveryLock = recoverylock.New(recoveryLockModuleAddresses(), appCodec,
 		app.AccountKeeper.AddressCodec(), &app.DistrKeeper, &app.SwingSetKeeper, bApp.LastBlockHeight, lastBlockTime,
 		runtime.NewKVStoreService(keys[upgradetypes.StoreKey]))
 	app.BankKeeper.AppendSendRestriction(app.recoveryLock.SendRestriction)
@@ -1256,6 +1250,14 @@ func (app *GaiaApp) Commit() (*abci.ResponseCommit, error) {
 // LoadHeight loads a particular height
 func (app *GaiaApp) LoadHeight(height int64) error {
 	return app.LoadVersion(height)
+}
+
+func recoveryLockModuleAddresses() map[string]bool {
+	addresses := make(map[string]bool, len(maccPerms))
+	for name := range maccPerms {
+		addresses[string(authtypes.NewModuleAddress(name))] = true
+	}
+	return addresses
 }
 
 // ModuleAccountAddrs returns all the app's module account addresses.
