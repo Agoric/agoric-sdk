@@ -1,3 +1,5 @@
+import { makeNameHubKit } from '@agoric/vats/src/nameHub.js';
+import { makeFakeBoard } from '@agoric/vats/tools/board-utils.js';
 import { AmountMath, makeIssuerKit } from '@agoric/ertp';
 import { makeRatio } from '@agoric/ertp/src/ratio.js';
 import { mustMatch } from '@agoric/store';
@@ -14,6 +16,7 @@ export const testWindDown = async ({
   psmTerms,
   feeMintAccess,
   minted,
+  packaged,
 }) => {
   const anchors = [
     'USDC',
@@ -30,6 +33,7 @@ export const testWindDown = async ({
   const scope = storageKit.rootNode.makeChildNode('IST');
   const fee = makeRatio(1n, minted.brand, 100n);
 
+  const pools = [];
   let funded;
   for (const name of anchors) {
     const anchor = makeIssuerKit(name);
@@ -56,12 +60,31 @@ export const testWindDown = async ({
       psmCreatorFacet: await E(kit.creatorFacet).getLimitedCreatorFacet(),
     });
     instancePrivateArgs.set(kit.instance, privateArgs);
+    pools.push({ name, anchor, kit });
     if (name === 'USDC') {
       // Change the fees after startup so a reset to the original terms is observable.
       const manager = E(E(kit.creatorFacet).getParamMgrRetriever()).get();
       await E(manager).updateParams({ GiveMintedFee: fee, WantMintedFee: fee });
       funded = { anchor, publicFacet: kit.publicFacet };
     }
+  }
+  const powers = {
+    consume: {
+      zoe,
+      instancePrivateArgs,
+      psmKit,
+      economicCommitteeCreatorFacet: committee,
+    },
+  };
+  if (packaged) {
+    await testPackagedSettlement(
+      packaged,
+      powers,
+      pools,
+      storageKit,
+      marshaller,
+    );
+    return;
   }
   assert(funded);
   const { anchor, publicFacet } = funded;
@@ -77,14 +100,6 @@ export const testWindDown = async ({
   await E(seat).getOfferResult();
   const ist = await E(seat).getPayout('Out');
 
-  const powers = {
-    consume: {
-      zoe,
-      instancePrivateArgs,
-      psmKit,
-      economicCommitteeCreatorFacet: committee,
-    },
-  };
   await stopPSMMinting(
     // @ts-expect-error test supplies only consumed powers
     powers,
@@ -162,3 +177,114 @@ export const testWindDown = async ({
   );
   return checkPublishedLimits;
 };
+
+async function testPackagedSettlement(
+  { execute, address, bankVat, walletFactoryInstallation },
+  powers,
+  pools,
+  storageKit,
+  marshaller,
+) {
+  const ledger = new Map();
+  const expected = new Map();
+  for (const [i, { name, anchor, kit }] of pools.entries()) {
+    const amount = AmountMath.make(anchor.brand, BigInt(i * 100));
+    expected.set(name, amount);
+
+    if (amount.value > 0n) {
+      const seat = await E(powers.consume.zoe).offer(
+        E(kit.publicFacet).makeWantMintedInvitation(),
+        { give: { In: amount } },
+        { In: anchor.mint.mintPayment(amount) },
+      );
+      await E(seat).getOfferResult();
+    }
+  }
+  const { nameHub: namesByAddress, nameAdmin: namesByAddressAdmin } =
+    makeNameHubKit();
+  let handler;
+  let nonce = 0;
+  const bridge = Far('test bank bridge', {
+    initHandler(h) {
+      handler = h;
+    },
+    fromBridge: update => E(handler).fromBridge(update),
+    toBridge(msg) {
+      if (msg.type === 'VBANK_GET_BALANCE') {
+        assert.equal(msg.address, address);
+        return String(ledger.get(msg.denom) || 0n);
+      }
+      assert.equal(msg.type, 'VBANK_GIVE');
+      assert.equal(msg.recipient, address);
+      const balance = (ledger.get(msg.denom) || 0n) + BigInt(msg.amount);
+      ledger.set(msg.denom, balance);
+      nonce += 1;
+      return harden({
+        type: 'VBANK_BALANCE_UPDATE',
+        nonce: String(nonce),
+        updated: [{ address, denom: msg.denom, amount: String(balance) }],
+      });
+    },
+  });
+  const bankManager = await E(bankVat).makeBankManager(bridge);
+  for (const { name, anchor } of pools) {
+    const { brand, issuer } = anchor;
+    await E(bankManager).addAsset(name, name, name, { brand, issuer });
+  }
+  const { creatorFacet: factory } = await E(powers.consume.zoe).startInstance(
+    walletFactoryInstallation,
+    {},
+    {
+      board: makeFakeBoard(),
+      agoricNames: makeNameHubKit().nameHub,
+      assetPublisher: bankManager,
+    },
+    { storageNode: storageKit.rootNode.makeChildNode('wallet') },
+  );
+  assert(!namesByAddress.has(address));
+  const consume = { ...powers.consume, bankManager };
+  await execute(consume);
+  assert(!namesByAddress.has(address));
+  for (const [name, amount] of expected) {
+    assert.equal(ledger.get(name) || 0n, amount.value);
+  }
+
+  const bank = await E(bankManager).getBankForAddress(address);
+  const [wallet, isNew] = await E(factory).provideSmartWallet(
+    address,
+    bank,
+    namesByAddressAdmin,
+  );
+  assert(isNew);
+  const deposit = await E(wallet).getDepositFacet();
+  assert.equal(
+    deposit,
+    await E(namesByAddress).lookup(address, 'depositFacet'),
+  );
+  for (const { name, anchor, kit } of pools) {
+    const amount = expected.get(name);
+    const filters = await E(powers.consume.zoe).getOfferFilter(kit.instance);
+    assert(filters.includes('giveMinted') && filters.includes('wantMinted'));
+    mustMatch(
+      await E(E(bank).getPurse(anchor.brand)).getCurrentAmount(),
+      amount,
+    );
+    mustMatch(
+      await E(kit.publicFacet).getPoolBalance(),
+      AmountMath.makeEmpty(anchor.brand),
+    );
+    const entries = storageKit.getValues(
+      `psmUpgradeTest.IST.${name}.settlement`,
+    );
+    const receipt = marshaller.fromCapData(JSON.parse(entries.at(-1)));
+    mustMatch(receipt, harden({ address, amount }));
+  }
+  // A deposit through the newly provisioned wallet increases its existing bank balance.
+  const { anchor, name } = pools.at(-1);
+  const extra = AmountMath.make(anchor.brand, 1n);
+  mustMatch(await E(deposit).receive(anchor.mint.mintPayment(extra)), extra);
+  mustMatch(
+    await E(E(bank).getPurse(anchor.brand)).getCurrentAmount(),
+    AmountMath.add(expected.get(name), extra),
+  );
+}
