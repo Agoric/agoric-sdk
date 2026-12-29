@@ -121,9 +121,10 @@ const main = async ({
     mustMatch(snapshot, BalanceSnapshotShape, 'opening balances');
     const legible = toLegible(vstorageKit.marshaller.toCapData(snapshot));
     await write(openingBalancesUrl, `${JSON.stringify(legible, null, 2)}\n`);
+    return openingPsms;
   };
 
-  await prepare();
+  const openingPsms = await prepare();
   try {
     await evalBundles('submission');
   } catch (error) {
@@ -146,6 +147,22 @@ const main = async ({
     );
     assert.equal(proposal.title, 'Core eval of submission');
     assert.equal(proposal.status, 'PROPOSAL_STATUS_PASSED');
+  }
+  // Passage precedes execution. Wait for the upgrade blocks to commit before
+  // starting either suite's bank and wallet queries.
+  const { query } = a3p.makeAgd({ execFileSync: run }).readOnly();
+  for (const { name } of openingPsms) {
+    await retryUntilCondition(
+      () => query(['vstorage', 'data', `published.psm.IST.${name}.settlement`]),
+      result => Boolean(result?.value),
+      `committed settlement for ${name}`,
+      {
+        maxRetries: 60,
+        retryIntervalMs: 1000,
+        setTimeout: schedule,
+        log: () => {},
+      },
+    );
   }
 };
 

@@ -36,18 +36,6 @@ test('IST reserves reach the DCF bank account before smart-wallet provisioning',
   };
   for (const { name, reserve, denom, bank } of opening) {
     const path = `psm.IST.${name}`;
-    await retryUntilCondition(
-      () => query(['vstorage', 'data', `published.${path}.settlement`]),
-      result =>
-        Boolean(
-          result &&
-          typeof result === 'object' &&
-          'value' in result &&
-          result.value,
-        ),
-      `DCF receipt for ${name}`,
-      retry,
-    );
     const receipt = await storage.readLatestHead(
       `published.${path}.settlement`,
     );
