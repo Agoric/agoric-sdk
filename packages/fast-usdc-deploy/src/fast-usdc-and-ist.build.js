@@ -30,6 +30,7 @@ export default async (homeP, endowments) => {
       refunds: { type: 'string' },
       'opco-address': { type: 'string' },
       'dcf-address': { type: 'string' },
+      'proposal-file': { type: 'string', default: 'fast-usdc-and-ist.json' },
     },
   });
   const dcfAddress = values['dcf-address'];
@@ -62,7 +63,7 @@ export default async (homeP, endowments) => {
     evals,
   };
   await (endowments.writeFile || writeFile)(
-    'fast-usdc-and-ist.json',
+    values['proposal-file'],
     `${JSON.stringify(content, null, 2)}\n`,
   );
 };

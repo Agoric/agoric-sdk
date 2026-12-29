@@ -49,7 +49,8 @@ cd a3p-integration/proposals/h:fast-usdc-wind-up
 ../../scripts/build-submission.sh ../../fast-usdc-deploy/test/a3p-fixture.build.js seed-submission
 ../../scripts/build-submission.sh ../../fast-usdc-deploy/src/fast-usdc-and-ist.build.js submission \
   --refunds a3p-integration/proposals/h:fast-usdc-wind-up/seed-submission/eval-fast-usdc-seed-refund-input.json \
-  --dcf-address agoric1r0q3ltgz67ldu86l9c6hvmwq5qke3af5h489vm
+  --dcf-address agoric1r0q3ltgz67ldu86l9c6hvmwq5qke3af5h489vm \
+  --proposal-file eval-ist-wind-down-proposal.json
 cd ../..
 yarn synthetic-chain test --start fast-usdc-wind-up -m fast-usdc-wind-up --exact
 ```
