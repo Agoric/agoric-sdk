@@ -1,7 +1,7 @@
 import { AmountMath, makeIssuerKit } from '@agoric/ertp';
 import { makeRatio } from '@agoric/ertp/src/ratio.js';
 import { mustMatch } from '@agoric/store';
-import { E } from '@endo/far';
+import { E, Far } from '@endo/far';
 import { stopPSMMinting } from '../../src/ist/settle-psms.js';
 
 export const testWindDown = async ({
@@ -53,6 +53,7 @@ export const testWindDown = async ({
       label: `psm-IST-${name}`,
       psm: kit.instance,
       psmAdminFacet: kit.adminFacet,
+      psmCreatorFacet: await E(kit.creatorFacet).getLimitedCreatorFacet(),
     });
     instancePrivateArgs.set(kit.instance, privateArgs);
     if (name === 'USDC') {
@@ -113,16 +114,51 @@ export const testWindDown = async ({
     );
   assert.equal(error, 'Request would exceed mint limit');
 
+  const staleInvitation = await E(publicFacet).makeGiveMintedInvitation();
   const redemption = await E(zoe).offer(
     E(publicFacet).makeGiveMintedInvitation(),
     { give: { In: minted.make(9900n) } },
     { In: ist },
   );
+  const { psmCreatorFacet } = psmKit.get(anchor.brand);
+  const purse = anchor.issuer.makeEmptyPurse();
+  let rejectedPayment;
+  const destination = Far('DCF test deposit facet', {
+    receive(payment) {
+      if (!rejectedPayment) {
+        rejectedPayment = payment;
+        throw Error('deposit unavailable');
+      }
+      assert.equal(payment, rejectedPayment);
+      return purse.deposit(payment);
+    },
+  });
+  const settle = () => E(psmCreatorFacet).settleAnchor('DCF', destination);
+  const rejection = await settle().then(
+    () => undefined,
+    err => err.message,
+  );
+  assert.equal(rejection, 'deposit unavailable');
+  const blocked = await E(zoe)
+    .offer(staleInvitation)
+    .then(
+      () => undefined,
+      err => err.message,
+    );
+  assert(blocked?.includes('not accepting offer with description'));
   await E(redemption).getOfferResult();
   const payout = await E(redemption).getPayout('Out');
   mustMatch(
     await E(anchor.issuer).getAmountOf(payout),
     AmountMath.make(anchor.brand, 9801n),
+  );
+  const remaining = AmountMath.make(anchor.brand, 199n);
+  mustMatch(await settle(), harden({ address: 'DCF', amount: remaining }));
+  mustMatch(await settle(), harden({ address: 'DCF', amount: remaining }));
+  mustMatch(purse.getCurrentAmount(), remaining);
+  mustMatch(
+    await E(publicFacet).getPoolBalance(),
+    AmountMath.makeEmpty(anchor.brand),
   );
   return checkPublishedLimits;
 };

@@ -46,7 +46,7 @@ const makeNatAmountShape = brand => harden({ brand, value: M.nat() });
  * @import {TypedPattern, Remote} from '@agoric/internal';
  * @import {Baggage} from '@agoric/vat-data'
  * @import {ContractMeta, FeeMintAccess, Invitation, ZCF, ZCFSeat} from '@agoric/zoe';
- * @import {Ratio} from '@agoric/ertp';
+ * @import {DepositFacet, Ratio} from '@agoric/ertp';
  * @import {GovernanceTerms} from '@agoric/governance/src/types.js';
  * @import {Amount} from '@agoric/ertp';
  * @import {Brand} from '@agoric/ertp';
@@ -187,7 +187,17 @@ export const start = async (zcf, privateArgs, baggage) => {
     AmountMath.makeEmpty(stableBrand),
   );
 
-  const { metricsKit } = await provideAll(baggage, {
+  const { metricsKit, settlementKit } = await provideAll(baggage, {
+    settlementKit: () =>
+      E.when(E(privateArgs.storageNode).makeChildNode('settlement'), node =>
+        makeRecorderKit(
+          node,
+          M.splitRecord({
+            address: M.string(),
+            amount: makeNatAmountShape(anchorBrand),
+          }),
+        ),
+      ),
     metricsKit: () =>
       E.when(E(privateArgs.storageNode).makeChildNode('metrics'), node =>
         makeRecorderKit(
@@ -198,6 +208,7 @@ export const start = async (zcf, privateArgs, baggage) => {
   });
   const topics = harden({
     metrics: makeRecorderTopic('PSM metrics', metricsKit),
+    settlement: makeRecorderTopic('PSM wind-down receipt', settlementKit),
   });
 
   const updateMetrics = () => {
@@ -221,6 +232,7 @@ export const start = async (zcf, privateArgs, baggage) => {
    * @param {Omit<MetricsNotification, 'anchorPoolBalance'>} target
    */
   const restoreMetricsHook = (seat, target) => {
+    assertTradingOpen();
     assert(
       AmountMath.isEmpty(anchorPool.getAmountAllocated('Anchor', anchorBrand)),
       'cannot restoreMetrics: anchorPool is not empty',
@@ -339,8 +351,15 @@ export const start = async (zcf, privateArgs, baggage) => {
     );
   };
 
+  // Swap handlers run synchronously. Once the payout seat is recorded,
+  // later deliveries cannot change the allocation being settled.
+  function assertTradingOpen() {
+    !baggage.has('anchorSettlement') || Fail`PSM is closed`;
+  }
+
   /** @param {ZCFSeat} seat */
   const giveMintedHook = seat => {
+    assertTradingOpen();
     const {
       give: { In: given },
       want: { Out: wanted } = { Out: undefined },
@@ -352,6 +371,7 @@ export const start = async (zcf, privateArgs, baggage) => {
 
   /** @param {ZCFSeat} seat */
   const wantMintedHook = seat => {
+    assertTradingOpen();
     const {
       give: { In: given },
       want: { Out: wanted } = { Out: undefined },
@@ -413,10 +433,64 @@ export const start = async (zcf, privateArgs, baggage) => {
     },
   );
 
+  let delivering = false;
+  /**
+   * @param {string} address
+   * @param {DepositFacet} destination
+   */
+  const settleAnchor = async (address, destination) => {
+    await null;
+    !delivering || Fail`Anchor settlement already in progress`;
+    delivering = true;
+    try {
+      if (!baggage.has('anchorSettlement')) {
+        const filters = await zcf.getOfferFilter();
+        await zcf.setOfferFilter([
+          ...new Set([...filters, 'wantMinted', 'giveMinted']),
+        ]);
+        const { zcfSeat, userSeat } = zcf.makeEmptySeatKit();
+        const payoutSeat = await userSeat;
+        const amount = anchorPool.getAmountAllocated('Anchor', anchorBrand);
+        if (!AmountMath.isEmpty(amount)) {
+          atomicTransfer(zcf, anchorPool, zcfSeat, { Anchor: amount });
+        }
+        // Transfer and exit are synchronous. Keep the payout seat across the
+        // asynchronous deposit so a retry can retrieve the original payment.
+        zcfSeat.exit();
+        baggage.init(
+          'anchorSettlement',
+          harden({ address, destination, amount, payoutSeat }),
+        );
+        updateMetrics();
+      }
+      const state = baggage.get('anchorSettlement');
+      (state.address === address && state.destination === destination) ||
+        Fail`Settlement destination changed`;
+      if (!baggage.has('anchorReceipt')) {
+        const { amount, payoutSeat } = state;
+        if (!AmountMath.isEmpty(amount)) {
+          const payment = await E(payoutSeat).getPayout('Anchor');
+          const received = await E(destination).receive(payment);
+          mustMatch(received, amount);
+        }
+        baggage.init('anchorReceipt', harden({ address, amount }));
+      }
+      const receipt = baggage.get('anchorReceipt');
+      if (!baggage.has('anchorReceiptPublished')) {
+        await E(settlementKit.recorder).write(receipt);
+        baggage.init('anchorReceiptPublished', true);
+      }
+      return receipt;
+    } finally {
+      delivering = false;
+    }
+  };
+
   const limitedCreatorFacet = prepareExo(
     baggage,
     'PSM machine',
     M.interface('PSM machine', {
+      settleAnchor: M.call(M.string(), M.remotable()).returns(M.promise()),
       getRewardAllocation: M.call().returns(AmountKeywordRecordShape),
       makeCollectFeesInvitation: M.call().returns(
         M.promise(/* InvitationShape */),
@@ -426,6 +500,7 @@ export const start = async (zcf, privateArgs, baggage) => {
       ),
     }),
     {
+      settleAnchor,
       getRewardAllocation() {
         return feePool.getCurrentAllocation();
       },
