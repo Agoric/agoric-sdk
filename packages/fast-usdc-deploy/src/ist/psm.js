@@ -102,6 +102,7 @@ export const meta = {
       // only necessary on first invocation, not subsequent
       feeMintAccess: FeeMintAccessShape,
       initialPoserInvitation: InvitationShape,
+      settlementNode: StorageNodeShape,
       windDownFees: { GiveMintedFee: RatioShape, WantMintedFee: RatioShape },
     },
   ),
@@ -122,6 +123,7 @@ harden(meta);
  * @param {{
  *   feeMintAccess: FeeMintAccess;
  *   initialPoserInvitation: Invitation;
+ *   settlementNode?: Remote<StorageNode>;
  *   windDownFees?: { GiveMintedFee: Ratio, WantMintedFee: Ratio };
  *   storageNode: Remote<StorageNode>;
  *   marshaller: Remote<Marshaller>;
@@ -187,17 +189,22 @@ export const start = async (zcf, privateArgs, baggage) => {
     AmountMath.makeEmpty(stableBrand),
   );
 
-  const { metricsKit, settlementKit } = await provideAll(baggage, {
+  const { settlementKit } = await provideAll(baggage, {
     settlementKit: () =>
-      E.when(E(privateArgs.storageNode).makeChildNode('settlement'), node =>
-        makeRecorderKit(
-          node,
-          M.splitRecord({
-            address: M.string(),
-            amount: makeNatAmountShape(anchorBrand),
-          }),
-        ),
+      E.when(
+        privateArgs.settlementNode ??
+          E(privateArgs.storageNode).makeChildNode('settlement'),
+        node =>
+          makeRecorderKit(
+            node,
+            M.splitRecord({
+              address: M.string(),
+              amount: makeNatAmountShape(anchorBrand),
+            }),
+          ),
       ),
+  });
+  const { metricsKit } = await provideAll(baggage, {
     metricsKit: () =>
       E.when(E(privateArgs.storageNode).makeChildNode('metrics'), node =>
         makeRecorderKit(

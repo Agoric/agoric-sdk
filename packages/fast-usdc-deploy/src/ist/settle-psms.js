@@ -77,10 +77,15 @@ const preparePSMs = async (
     const initialPoserInvitation = await E(
       economicCommitteeCreatorFacet,
     ).getPoserInvitation();
+    // A vat upgrade must finish startup before making inter-vat calls.
+    const settlementNode = await E(privateArgs.storageNode).makeChildNode(
+      'settlement',
+    );
     await E(psmAdminFacet).upgradeContract(
       psmRef.bundleID,
       harden({
         ...privateArgs,
+        settlementNode,
         initialPoserInvitation,
         windDownFees: {
           GiveMintedFee: GiveMintedFee.value,
