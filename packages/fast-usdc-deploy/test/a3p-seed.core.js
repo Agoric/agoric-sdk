@@ -14,7 +14,7 @@ import { SEED_COMPLETION } from './a3p-completion-paths.js';
  * Deposit the fixture holders' USDC for bank-held FastLP, then accrue income
  * and pay principal to the borrower using the test-only contract bundle.
  * @param {BootstrapPowers & FastUSDCCorePowers} powers
- * @param {{options: {seedCode: {bundleID: BundleID}, fixture: {holders: {address: string, shares: string}[], borrower: string, principal: string, poolIncome: string}}}} config
+ * @param {{options: {seedCode: {bundleID: BundleID}, fixture: {holders: {address: string, shares: string}[], borrower: string, anchorSeed: string, principal: string, poolIncome: string}}}} config
  * @see {@link https://docs.agoric.com/reference/zoe-api/zoe | Zoe offers}
  */
 export const seed = async (powers, config) => {
@@ -34,6 +34,17 @@ export const seed = async (powers, config) => {
   );
   const getPurse = (address, brand) =>
     E(E(bankManager).getBankForAddress(address)).getPurse(brand);
+  const psm = await E(agoricNames).lookup('instance', 'psm-IST-USDC');
+  const anchor = AmountMath.make(USDC, BigInt(fixture.anchorSeed));
+  const funder = fixture.holders[0].address;
+  const seedSeat = await E(zoe).offer(
+    E(E(zoe).getPublicFacet(psm)).makeWantMintedInvitation(),
+    harden({ give: { In: anchor } }),
+    harden({ In: await E(getPurse(funder, USDC)).withdraw(anchor) }),
+  );
+  await E(seedSeat).getOfferResult();
+  const ist = await E(agoricNames).lookup('brand', 'IST');
+  await E(getPurse(funder, ist)).deposit(await E(seedSeat).getPayout('Out'));
   for (const holder of fixture.holders) {
     const cash = AmountMath.make(USDC, BigInt(holder.shares));
     const shares = AmountMath.make(FastLP, BigInt(holder.shares));

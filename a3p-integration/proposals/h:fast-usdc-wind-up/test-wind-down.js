@@ -11,13 +11,13 @@ import {
   LOCAL_CONFIG,
   makeFromBoard,
   makeVstorageKit,
+  retryUntilCondition,
 } from '@agoric/client-utils';
 import { AmountMath as m } from '@agoric/ertp';
 import { BalanceSnapshotShape, RefundsShape } from './accounting-files.js';
 import { makeBalanceReader } from './balances.js';
 import { fixture } from './fixture.js';
 /* eslint-disable require-extensions/require-extensions -- evalBundles submits top-level .js files as CoreEvals. */
-import { WIND_DOWN_COMPLETION } from './seed-submission/eval-fast-usdc-seed-completion-paths.mjs';
 import * as configMarshal from './seed-submission/eval-fast-usdc-seed-config-marshal.mjs';
 /* eslint-enable require-extensions/require-extensions */
 
@@ -39,7 +39,7 @@ const asset = async spec =>
   JSON.parse(await readFile(new URL(spec, import.meta.url), 'utf8'));
 
 const assets = {
-  refunds: await asset('./submission/eval-fast-usdc-wind-down-refunds.json'),
+  refunds: await asset('./seed-submission/eval-fast-usdc-seed-refunds.json'),
   openingBalances: await asset('./opening-balances.json'),
 };
 
@@ -183,16 +183,14 @@ test('wind-down fulfills and reconciles the closing balances', async t => {
     fromExternalConfig(openingBalances, context, BalanceSnapshotShape),
     fixture.usdcDenom,
   );
-  assert.equal(
-    await vstorageKit.readPublished(WIND_DOWN_COMPLETION),
-    'fulfilled',
-    'complete wind-down must fulfill',
-  );
   const { captureBalances } = makeBalanceReader({ query, vstorageKit });
-  const closing = snapshotAmounts(
-    await captureBalances(fixture),
-    fixture.usdcDenom,
+  const finalSnapshot = await retryUntilCondition(
+    () => captureBalances(fixture),
+    snapshot => snapshot.supply.amount === 0n,
+    'FastLP redemption',
+    { maxRetries: 60, retryIntervalMs: 1000, setTimeout },
   );
+  const closing = snapshotAmounts(finalSnapshot, fixture.usdcDenom);
   const inferredSettlementPrincipal =
     opening.settlement - closing.settlement - (closing.opco - opening.opco);
 

@@ -3,6 +3,8 @@
 /** USDC amounts are in micro-USDC. Holder shares are in FastLP base units. */
 export const fixture = harden(
   /** @type {const} */ ({
+    dcf: 'agoric1r0q3ltgz67ldu86l9c6hvmwq5qke3af5h489vm',
+    anchorSeed: 10_000n,
     settlement: 12_634_742_981n,
     poolBank: 99_850n,
     principal: 299_739_207n,
