@@ -102,6 +102,7 @@ export const meta = {
       // only necessary on first invocation, not subsequent
       feeMintAccess: FeeMintAccessShape,
       initialPoserInvitation: InvitationShape,
+      windDownFees: { GiveMintedFee: RatioShape, WantMintedFee: RatioShape },
     },
   ),
 };
@@ -121,6 +122,7 @@ harden(meta);
  * @param {{
  *   feeMintAccess: FeeMintAccess;
  *   initialPoserInvitation: Invitation;
+ *   windDownFees?: { GiveMintedFee: Ratio, WantMintedFee: Ratio };
  *   storageNode: Remote<StorageNode>;
  *   marshaller: Remote<Marshaller>;
  * }} privateArgs
@@ -163,6 +165,10 @@ export const start = async (zcf, privateArgs, baggage) => {
       },
       privateArgs.storageNode,
       cachingMarshaller,
+      privateArgs.windDownFees && {
+        ...privateArgs.windDownFees,
+        MintLimit: emptyStable,
+      },
     );
 
   const anchorPool = provideEmptySeat(zcf, baggage, 'anchorPoolSeat');
