@@ -78,6 +78,9 @@ if ! test -z "$MESSAGE_FILE_PATH"; then
   echo "$exit_message" | grep --extended-regexp --silent "^exit code 0$"
 fi
 
+echo ACCEPTANCE TESTING application.db copy
+./appdb-copy-test.sh
+
 echo ACCEPTANCE TESTING state sync
 ./state-sync-snapshots-test.sh
 ./genesis-test.sh
