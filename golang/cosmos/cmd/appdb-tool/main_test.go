@@ -115,6 +115,12 @@ func TestCopy(t *testing.T) {
 			for _, store := range []string{"bank", "empty", "rare", "single"} {
 				require.Regexp(t, fmt.Sprintf(`%s +%d roots match \(heights %d to %d\)`, store, heights+1-tc.first, tc.first, heights), out.String())
 			}
+			if tc.first == 1 {
+				require.NotContains(t, out.String(), "listed heights")
+			} else {
+				require.Regexp(t, fmt.Sprintf(`bank +no root for %d listed heights \(between 1 and %d\)`, tc.first-1, tc.first-1), out.String())
+				require.NotRegexp(t, `swingset +no`, out.String())
+			}
 			require.NoError(t, run(io.Discard, []string{"check", "-skip", "swingset", dst}))
 			require.ErrorContains(t, run(io.Discard, []string{"check", dst}), "swingset: root at latest height")
 
@@ -228,4 +234,31 @@ func TestCheckComparesToSource(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 	require.ErrorContains(t, checkDB(io.Discard, db, ranges, copied, nil, ""), "bank: copy differs")
+}
+
+// A store that was dropped along with its data still shows up in the report.
+func TestCheckReportsMissingData(t *testing.T) {
+	dir, _ := makeNode(t, pruningtypes.NewPruningOptions(pruningtypes.PruningNothing))
+	path := filepath.Join(dir, "application.db")
+	change(t, path, func(db *leveldb.DB) {
+		for h := int64(5); h <= 9; h++ {
+			info, err := getCommitInfo(db, h)
+			require.NoError(t, err)
+			info.StoreInfos = append(info.StoreInfos,
+				storetypes.StoreInfo{Name: "dropped", CommitId: storetypes.CommitID{Version: h, Hash: make([]byte, 32)}},
+				storetypes.StoreInfo{Name: "mem_capability"})
+			value, err := info.Marshal()
+			require.NoError(t, err)
+			require.NoError(t, db.Put(commitInfoKey(h), value, nil))
+		}
+		// A hole in the history of a store that is still there.
+		for _, h := range []int64{12, 14} {
+			require.NoError(t, db.Delete([]byte(string(storeRange("bank").Start)+string(nodeKey(h, 1))), nil))
+		}
+	})
+	var out bytes.Buffer
+	require.NoError(t, run(&out, []string{"check", path}))
+	require.Regexp(t, `dropped +no data at all for 5 listed heights \(between 5 and 9\)`, out.String())
+	require.Regexp(t, `bank +no root for 2 listed heights \(between 12 and 14\)`, out.String())
+	require.NotContains(t, out.String(), "mem_capability")
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"runtime"
 	"slices"
@@ -53,6 +54,23 @@ type rootStats struct {
 	unlisted int64 // no commit info lists this store at that height
 	first    int64
 	last     int64
+	heights  heightSet // of the matched roots
+}
+
+// A heightSet has one bit per height, so a few MB for a long-lived chain.
+type heightSet []uint64
+
+func (s *heightSet) add(height int64) {
+	word := int(height / 64)
+	if word >= len(*s) {
+		*s = append(*s, make([]uint64, word+1-len(*s))...)
+	}
+	(*s)[word] |= 1 << (height % 64)
+}
+
+func (s heightSet) has(height int64) bool {
+	word := int(height / 64)
+	return word < len(s) && s[word]&(1<<(height%64)) != 0
 }
 
 // checkDB reads the entire DB. It checks that
@@ -62,6 +80,9 @@ type rootStats struct {
 //   - the latest commit info has a root for every store it lists
 //   - each commit info gives the app hash of the next block header, if given a
 //     block store
+//
+// It reports stores that commit infos list at heights without a root. That is
+// not an error, since pruning removes roots but keeps commit infos.
 //
 // It does not check tree nodes other than the roots.
 func checkDB(out io.Writer, db *leveldb.DB, ranges []keyRange, copied []copiedRange, skip []string, blockstore string) error {
@@ -97,7 +118,12 @@ func checkDB(out io.Writer, db *leveldb.DB, ranges []keyRange, copied []copiedRa
 	}
 	wg.Wait()
 
+	roots := map[string]heightSet{}
 	for i, r := range ranges {
+		if r.Store == "" {
+			continue
+		}
+		roots[r.Store] = stats[i].heights
 		if s := stats[i]; r.Store != "" && !slices.Contains(skip, r.Store) && errs[i] == nil {
 			fmt.Fprintf(out, "%-24s %d roots match (heights %d to %d)", r.Store, s.matched, s.first, s.last)
 			if s.unlisted > 0 {
@@ -106,7 +132,7 @@ func checkDB(out io.Writer, db *leveldb.DB, ranges []keyRange, copied []copiedRa
 			fmt.Fprintln(out)
 		}
 	}
-	errs = append(errs, checkLatest(out, db, skip), checkCommitInfos(out, db, blockstore))
+	errs = append(errs, checkLatest(out, db, skip), checkCommitInfos(out, db, roots, skip, blockstore))
 	return errors.Join(errs...)
 }
 
@@ -191,6 +217,7 @@ func checkRange(db *leveldb.DB, r keyRange) (*digest, rootStats, error) {
 			s.first = version
 		}
 		s.last = version
+		s.heights.add(version)
 		s.matched++
 	}
 	return d, s, it.Error()
@@ -342,8 +369,9 @@ func readBytes(b []byte) (value, rest []byte, err error) {
 }
 
 // checkCommitInfos decodes every commit info, and compares the app hash it
-// gives to the next block's header if there is a block store.
-func checkCommitInfos(out io.Writer, db *leveldb.DB, blockstore string) error {
+// gives to the next block's header if there is a block store. It reports which
+// stores lack roots, given the heights that have one for each store.
+func checkCommitInfos(out io.Writer, db *leveldb.DB, roots map[string]heightSet, skip []string, blockstore string) error {
 	var blocks *leveldb.DB
 	if blockstore != "" {
 		var err error
@@ -355,7 +383,8 @@ func checkCommitInfos(out io.Writer, db *leveldb.DB, blockstore string) error {
 
 	var total, matched atomic.Int64
 	workers := runtime.GOMAXPROCS(0)
-	check := func(version int64, value []byte) error {
+	missing := make([]map[string]missingRoots, workers)
+	check := func(worker int, version int64, value []byte) error {
 		info := new(storetypes.CommitInfo)
 		if err := info.Unmarshal(value); err != nil {
 			return fmt.Errorf("commit info %d: %s", version, err)
@@ -364,6 +393,12 @@ func checkCommitInfos(out io.Writer, db *leveldb.DB, blockstore string) error {
 			return fmt.Errorf("commit info %d is for height %d", version, info.Version)
 		}
 		total.Add(1)
+		for _, s := range info.StoreInfos {
+			// Older SDK versions also list in-memory stores, without a hash.
+			if len(s.CommitId.Hash) > 0 && !roots[s.Name].has(version) {
+				missing[worker][s.Name] = missing[worker][s.Name].merge(missingRoots{1, version, version})
+			}
+		}
 		if blocks == nil {
 			return nil
 		}
@@ -392,12 +427,13 @@ func checkCommitInfos(out io.Writer, db *leveldb.DB, blockstore string) error {
 	errs := make([]error, workers+1)
 	var wg sync.WaitGroup
 	for i := range workers {
+		missing[i] = map[string]missingRoots{}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for x := range items {
 				if errs[i] == nil {
-					errs[i] = check(x.version, x.value)
+					errs[i] = check(i, x.version, x.value)
 				}
 			}
 		}()
@@ -430,5 +466,33 @@ func checkCommitInfos(out io.Writer, db *leveldb.DB, blockstore string) error {
 		}
 	}
 	fmt.Fprintln(out)
+
+	all := map[string]missingRoots{}
+	for _, m := range missing {
+		for name, x := range m {
+			all[name] = all[name].merge(x)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(all)) {
+		if slices.Contains(skip, name) {
+			continue
+		}
+		what := "no root"
+		if _, found := roots[name]; !found {
+			what = "no data at all"
+		}
+		x := all[name]
+		fmt.Fprintf(out, "%-24s %s for %d listed heights (between %d and %d)\n", name, what, x.count, x.first, x.last)
+	}
 	return nil
+}
+
+// missingRoots counts heights whose commit info lists a store without a root.
+type missingRoots struct{ count, first, last int64 }
+
+func (a missingRoots) merge(b missingRoots) missingRoots {
+	if a.count == 0 {
+		return b
+	}
+	return missingRoots{a.count + b.count, min(a.first, b.first), max(a.last, b.last)}
 }

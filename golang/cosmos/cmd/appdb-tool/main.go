@@ -24,7 +24,7 @@ const usage = `Usage:
   appdb-tool check [-skip STORE,...] [-blockstore DB] DB
       Check root hashes against the commit info of each height, and commit
       infos against block headers if given a block store. Skipped stores must
-      be absent.
+      be absent. Also reports stores that commit infos list but have no data.
 
 DB paths are goleveldb directories, such as ~/.agoric/data/application.db.
 The node must be stopped. No command modifies its input.
