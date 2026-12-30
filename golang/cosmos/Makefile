@@ -48,7 +48,7 @@ SHARED_BUILD_FLAGS := -tags "$(build_tags)" -gcflags '$(gcflags)' -ldflags '$(sh
 all: compile-chain
 
 compile-chain: compile-agd compile-daemon
-compile-go: compile-agd compile-libdaemon
+compile-go: compile-agd compile-libdaemon compile-appdb-tool
 compile-node: node-compile-gyp
 
 compile-daemon: compile-libdaemon node-compile-gyp
@@ -63,6 +63,9 @@ node-compile-gyp:
 
 compile-agd: go.sum
 	go build -v $(MOD_READONLY) $(BUILD_FLAGS) -buildmode=exe -o build/agd ./cmd/agd
+
+compile-appdb-tool: go.sum
+	go build -v $(MOD_READONLY) $(BUILD_FLAGS) -buildmode=exe -o build/appdb-tool ./cmd/appdb-tool
 
 install-agd: go.sum
 	go install -v $(MOD_READONLY) $(BUILD_FLAGS) -buildmode=exe ./cmd/agd
