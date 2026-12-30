@@ -74,19 +74,8 @@ func copyDB(out io.Writer, src, dst string, opts copyOptions) error {
 		return err
 	}
 
-	// A skip list means unknown stores are kept. Reject names that match
-	// nothing, since a typo would otherwise silently keep the store.
-	var found []string
-	for _, r := range ranges {
-		if r.Store != "" {
-			found = append(found, r.Store)
-		}
-	}
-	fmt.Fprintf(out, "stores found: %s\n", strings.Join(found, " "))
-	for _, name := range slices.Concat(opts.skip, opts.latest) {
-		if !slices.Contains(found, name) {
-			return fmt.Errorf("store not found: %q", name)
-		}
+	if err := checkNames(out, ranges, slices.Concat(opts.skip, opts.latest)); err != nil {
+		return err
 	}
 	for _, name := range opts.latest {
 		if slices.Contains(opts.skip, name) {
@@ -142,6 +131,53 @@ func copyDB(out io.Writer, src, dst string, opts copyOptions) error {
 		return err
 	}
 	return os.Remove(filepath.Join(dst, progressFile))
+}
+
+func checkNames(out io.Writer, ranges []keyRange, names []string) error {
+	// A skip list means unknown stores are kept. Reject names that match
+	// nothing, since a typo would otherwise silently keep the store.
+	var found []string
+	for _, r := range ranges {
+		if r.Store != "" {
+			found = append(found, r.Store)
+		}
+	}
+	fmt.Fprintf(out, "stores found: %s\n", strings.Join(found, " "))
+	for _, name := range names {
+		if !slices.Contains(found, name) {
+			return fmt.Errorf("store not found: %q", name)
+		}
+	}
+	return nil
+}
+
+// dropped returns which parts of a range to leave out.
+func (opts copyOptions) dropped(r keyRange) []util.Range {
+	switch {
+	case r.Store == "":
+		return nil
+	case slices.Contains(opts.skip, r.Store):
+		return []util.Range{r.Range}
+	case opts.dropOrphans:
+		return []util.Range{orphanRange(r.Store)}
+	}
+	return nil
+}
+
+// kept returns the other parts.
+func (opts copyOptions) kept(r keyRange) []util.Range {
+	var parts []util.Range
+	start := r.Start
+	for _, d := range opts.dropped(r) {
+		if !bytes.Equal(start, d.Start) {
+			parts = append(parts, util.Range{Start: start, Limit: d.Start})
+		}
+		start = d.Limit
+	}
+	if start == nil || !bytes.Equal(start, r.Limit) {
+		parts = append(parts, util.Range{Start: start, Limit: r.Limit})
+	}
+	return parts
 }
 
 // writeCopy copies what task does not cover yet, to the DB in an existing
@@ -253,13 +289,8 @@ func writeCopy(out io.Writer, source *leveldb.DB, path string, ranges []keyRange
 				}
 				continue
 			}
-			parts := []util.Range{r.Range}
-			if r.Store != "" && opts.dropOrphans {
-				// Not even reading them saves a lot of time on an archive.
-				orphans := orphanRange(r.Store)
-				parts = []util.Range{{Start: r.Start, Limit: orphans.Start}, {Start: orphans.Limit, Limit: r.Limit}}
-			}
-			for _, part := range parts {
+			// Not even reading the orphans saves a lot of time on an archive.
+			for _, part := range opts.kept(r) {
 				if lastKey != nil {
 					if part.Limit != nil && bytes.Compare(lastKey, part.Limit) >= 0 {
 						continue
@@ -308,7 +339,8 @@ func writeCopy(out io.Writer, source *leveldb.DB, path string, ranges []keyRange
 		if c.Store == "" || !slices.Contains(opts.latest, c.Store) || c.latest > 0 {
 			continue
 		}
-		if err := clearStore(dest, c.Store); err != nil {
+		// An interrupted copy can have left some of it behind.
+		if _, err := clearRange(dest, c.Range); err != nil {
 			return nil, fmt.Errorf("%s: %s", c.Store, err)
 		}
 		n, err := copyLatest(source, dest, c.Store)

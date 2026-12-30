@@ -142,6 +142,51 @@ func checkDB(out io.Writer, db *leveldb.DB, ranges []keyRange, copied []copiedRa
 	return errors.Join(errs...)
 }
 
+// checkSource does the same checks, after reading the DB that this one was made
+// from. Both must have the same entries, except for what opts leaves out.
+func checkSource(out io.Writer, source, db *leveldb.DB, opts copyOptions) error {
+	ranges, err := findRanges(source)
+	if err != nil {
+		return err
+	}
+	if err := checkNames(out, ranges, opts.skip); err != nil {
+		return err
+	}
+	expected := make([]copiedRange, len(ranges))
+	errs := make([]error, len(ranges))
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, max(2, runtime.GOMAXPROCS(0)/2))
+	for i, r := range ranges {
+		expected[i] = copiedRange{keyRange: r, digest: newDigest()}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			for _, part := range opts.kept(r) {
+				it := source.NewIterator(&part, &opt.ReadOptions{DontFillCache: true})
+				for it.Next() {
+					expected[i].add(it.Key(), it.Value())
+				}
+				it.Release()
+				if err := it.Error(); err != nil {
+					errs[i] = fmt.Errorf("reading %s from the source: %s", r.label(), err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	if err := checkDB(out, db, ranges, expected, opts.skip, opts.blockstore); err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "all entries match the source")
+	return nil
+}
+
 func getLatestVersion(db *leveldb.DB) (int64, error) {
 	value, err := db.Get([]byte(latestVersionKey), nil)
 	if err != nil {
