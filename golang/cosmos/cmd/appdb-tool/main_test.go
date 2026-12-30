@@ -1,0 +1,231 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+
+	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
+	dbm "github.com/cosmos/cosmos-db"
+	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb"
+
+	"cosmossdk.io/log"
+	"cosmossdk.io/store/metrics"
+	pruningtypes "cosmossdk.io/store/pruning/types"
+	"cosmossdk.io/store/rootmulti"
+	storetypes "cosmossdk.io/store/types"
+)
+
+const heights = 30
+
+func openStore(t *testing.T, dir string, pruning pruningtypes.PruningOptions, names ...string) (*rootmulti.Store, map[string]storetypes.StoreKey, dbm.DB) {
+	t.Helper()
+	db, err := dbm.NewGoLevelDB("application", dir, nil)
+	require.NoError(t, err)
+	rs := rootmulti.NewStore(db, log.NewNopLogger(), metrics.NewNoOpMetrics())
+	rs.SetPruning(pruning)
+	rs.SetIAVLSyncPruning(true) // otherwise pruning may not happen before closing
+	keys := map[string]storetypes.StoreKey{}
+	for _, name := range names {
+		keys[name] = storetypes.NewKVStoreKey(name)
+		rs.MountStoreWithDB(keys[name], storetypes.StoreTypeIAVL, nil)
+	}
+	require.NoError(t, rs.LoadLatestVersion())
+	return rs, keys, db
+}
+
+// makeNode creates an application.db and blockstore.db using the SDK's own
+// store, covering each form that a root can take.
+func makeNode(t *testing.T, pruning pruningtypes.PruningOptions) (dir string, appHash []byte) {
+	t.Helper()
+	dir = t.TempDir()
+	rs, keys, db := openStore(t, dir, pruning, "bank", "empty", "rare", "single", "swingset")
+	blocks, err := leveldb.OpenFile(filepath.Join(dir, "blockstore.db"), nil)
+	require.NoError(t, err)
+
+	for h := 1; h <= heights; h++ {
+		for i := range 20 {
+			key := fmt.Appendf(nil, "k%03d", (h*7+i*3)%50)
+			rs.GetCommitKVStore(keys["bank"]).Set(key, fmt.Appendf(nil, "bank %d %d", h, i))
+			rs.GetCommitKVStore(keys["swingset"]).Set(key, bytes.Repeat([]byte{byte(h)}, 100))
+		}
+		if h%10 == 1 { // other heights refer to an earlier root
+			rs.GetCommitKVStore(keys["rare"]).Set([]byte{byte(h)}, []byte("x"))
+		}
+		if h == 5 { // the root is a leaf
+			rs.GetCommitKVStore(keys["single"]).Set([]byte("only"), []byte("leaf"))
+		}
+		if h == 20 { // the root becomes a node from an earlier height
+			rs.GetCommitKVStore(keys["rare"]).Delete([]byte{1})
+		}
+		id := rs.Commit()
+		require.EqualValues(t, h, id.Version)
+		appHash = id.Hash
+		meta := cmtproto.BlockMeta{Header: cmtproto.Header{Height: id.Version + 1, AppHash: id.Hash}}
+		value, err := meta.Marshal()
+		require.NoError(t, err)
+		require.NoError(t, blocks.Put(fmt.Appendf(nil, "H:%d", id.Version+1), value, nil))
+	}
+	require.NoError(t, blocks.Close())
+	if pruning.Strategy != pruningtypes.PruningNothing {
+		require.NoError(t, rs.PruneStores(heights-10))
+	}
+	require.NoError(t, db.Close())
+	return dir, appHash
+}
+
+func change(t *testing.T, path string, f func(db *leveldb.DB)) {
+	t.Helper()
+	db, err := leveldb.OpenFile(path, nil)
+	require.NoError(t, err)
+	f(db)
+	require.NoError(t, db.Close())
+}
+
+func TestCopy(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pruning pruningtypes.PruningOptions
+		first   int // height of the first root
+	}{
+		"archive": {pruningtypes.NewPruningOptions(pruningtypes.PruningNothing), 1},
+		"pruned":  {pruningtypes.NewCustomPruningOptions(5, 10), heights - 5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pruning := tc.pruning
+			dir, appHash := makeNode(t, pruning)
+			src := filepath.Join(dir, "application.db")
+			blocks := filepath.Join(dir, "blockstore.db")
+			// Keys that the tool does not know about must be kept.
+			change(t, src, func(db *leveldb.DB) {
+				for _, k := range []string{"a", "s/k:odd", "s/pruneheights", "zzz", "\xff\xff\xff\xff\xffz"} {
+					require.NoError(t, db.Put([]byte(k), []byte("unknown"), nil))
+				}
+			})
+
+			dstDir := t.TempDir()
+			dst := filepath.Join(dstDir, "application.db")
+			var out bytes.Buffer
+			require.NoError(t, run(&out, []string{"copy", "-skip", "swingset", "-blockstore", blocks, src, dst}))
+			t.Log(out.String())
+			require.Contains(t, out.String(), fmt.Sprintf("%d match a block header", heights))
+			for _, store := range []string{"bank", "empty", "rare", "single"} {
+				require.Regexp(t, fmt.Sprintf(`%s +%d roots match \(heights %d to %d\)`, store, heights+1-tc.first, tc.first, heights), out.String())
+			}
+			require.NoError(t, run(io.Discard, []string{"check", "-skip", "swingset", dst}))
+			require.ErrorContains(t, run(io.Discard, []string{"check", dst}), "swingset: root at latest height")
+
+			// Compare without relying on the tool's own checks.
+			require.Equal(t, entries(t, src, "s/k:swingset/"), entries(t, dst, ""))
+
+			// The SDK can use the copy, history included.
+			old, oldKeys, oldDB := openStore(t, dir, pruning, "bank", "rare", "single", "empty", "swingset")
+			rs, keys, db := openStore(t, dstDir, pruning, "bank", "rare", "single", "empty")
+			defer oldDB.Close()
+			defer db.Close()
+			require.EqualValues(t, heights, rs.LastCommitID().Version)
+			require.Equal(t, appHash, rs.LastCommitID().Hash)
+			at := int64(heights - 3)
+			was, err := old.CacheMultiStoreWithVersion(at)
+			require.NoError(t, err)
+			is, err := rs.CacheMultiStoreWithVersion(at)
+			require.NoError(t, err)
+			for i := range 50 {
+				key := fmt.Appendf(nil, "k%03d", i)
+				require.Equal(t, was.GetKVStore(oldKeys["bank"]).Get(key), is.GetKVStore(keys["bank"]).Get(key))
+			}
+			rs.GetCommitKVStore(keys["bank"]).Set([]byte("new"), []byte("value"))
+			require.EqualValues(t, heights+1, rs.Commit().Version)
+		})
+	}
+}
+
+func entries(t *testing.T, path, without string) map[string]string {
+	t.Helper()
+	db, err := openReadOnly(path)
+	require.NoError(t, err)
+	defer db.Close()
+	all := map[string]string{}
+	it := db.NewIterator(nil, nil)
+	defer it.Release()
+	for it.Next() {
+		if without == "" || !bytes.HasPrefix(it.Key(), []byte(without)) {
+			all[string(it.Key())] = string(it.Value())
+		}
+	}
+	require.NoError(t, it.Error())
+	return all
+}
+
+func TestCopyRefuses(t *testing.T) {
+	dir, _ := makeNode(t, pruningtypes.NewPruningOptions(pruningtypes.PruningNothing))
+	src := filepath.Join(dir, "application.db")
+	dst := filepath.Join(t.TempDir(), "copy.db")
+	require.ErrorContains(t, copyDB(io.Discard, src, dst, []string{"swingsets"}, ""), "not found")
+	require.NoError(t, os.Mkdir(dst+partialSuffix, 0o755))
+	require.ErrorContains(t, copyDB(io.Discard, src, dst, nil, ""), "already exists")
+	require.NoDirExists(t, dst)
+}
+
+func TestCheckFindsDamage(t *testing.T) {
+	bankRoot := string(storeRange("bank").Start) + string(nodeKey(12, 1))
+	for name, tc := range map[string]struct {
+		db, key string
+		edit    func(value []byte) []byte
+		want    string
+	}{
+		"changed root": {"application.db", bankRoot, func(v []byte) []byte {
+			v[len(v)-20]++ // inside the hash or a child key
+			return bytes.Replace(v, v[8:20], make([]byte, 12), 1)
+		}, "bank: root at height 12"},
+		"changed commit info": {"application.db", "s/12", func(v []byte) []byte {
+			info := new(storetypes.CommitInfo)
+			_ = info.Unmarshal(v)
+			info.StoreInfos = info.StoreInfos[1:]
+			v, _ = info.Marshal()
+			return v
+		}, "commit info 12 gives app hash"},
+		"missing latest root": {"application.db", string(storeRange("bank").Start) + string(nodeKey(heights, 1)), nil, "bank: root at latest height"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, _ := makeNode(t, pruningtypes.NewPruningOptions(pruningtypes.PruningNothing))
+			change(t, filepath.Join(dir, tc.db), func(db *leveldb.DB) {
+				if tc.edit == nil {
+					require.NoError(t, db.Delete([]byte(tc.key), nil))
+					return
+				}
+				v, err := db.Get([]byte(tc.key), nil)
+				require.NoError(t, err)
+				require.NoError(t, db.Put([]byte(tc.key), tc.edit(v), nil))
+			})
+			err := run(io.Discard, []string{"check", "-blockstore", filepath.Join(dir, "blockstore.db"), filepath.Join(dir, "application.db")})
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+// The comparison with the source must not depend on the hash checks, which
+// only cover roots.
+func TestCheckComparesToSource(t *testing.T) {
+	dir, _ := makeNode(t, pruningtypes.NewPruningOptions(pruningtypes.PruningNothing))
+	path := filepath.Join(dir, "application.db")
+	db, err := openReadOnly(path)
+	require.NoError(t, err)
+	ranges, err := findRanges(db)
+	require.NoError(t, err)
+	copied, err := writeCopy(io.Discard, db, filepath.Join(dir, "copy"), ranges, nil)
+	require.NoError(t, err)
+	require.NoError(t, checkDB(io.Discard, db, ranges, copied, nil, ""))
+	require.NoError(t, db.Close())
+
+	change(t, path, func(db *leveldb.DB) {
+		require.NoError(t, db.Put([]byte(string(storeRange("bank").Start)+string(nodeKey(12, 2))), []byte("bad"), nil))
+	})
+	db, err = openReadOnly(path)
+	require.NoError(t, err)
+	defer db.Close()
+	require.ErrorContains(t, checkDB(io.Discard, db, ranges, copied, nil, ""), "bank: copy differs")
+}
