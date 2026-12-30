@@ -2,16 +2,21 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	dbm "github.com/cosmos/cosmos-db"
+	"github.com/cosmos/iavl"
 	"github.com/stretchr/testify/require"
 	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/util"
 
 	"cosmossdk.io/log"
 	"cosmossdk.io/store/metrics"
@@ -170,9 +175,9 @@ func TestCopyRefuses(t *testing.T) {
 	dir, _ := makeNode(t, pruningtypes.NewPruningOptions(pruningtypes.PruningNothing))
 	src := filepath.Join(dir, "application.db")
 	dst := filepath.Join(t.TempDir(), "copy.db")
-	require.ErrorContains(t, copyDB(io.Discard, src, dst, []string{"swingsets"}, nil, ""), "not found")
+	require.ErrorContains(t, copyDB(io.Discard, src, dst, copyOptions{skip: []string{"swingsets"}}), "not found")
 	require.NoError(t, os.Mkdir(dst+partialSuffix, 0o755))
-	require.ErrorContains(t, copyDB(io.Discard, src, dst, nil, nil, ""), "already exists")
+	require.ErrorContains(t, copyDB(io.Discard, src, dst, copyOptions{}), "already exists")
 	require.NoDirExists(t, dst)
 }
 
@@ -222,7 +227,7 @@ func TestCheckComparesToSource(t *testing.T) {
 	require.NoError(t, err)
 	ranges, err := findRanges(db)
 	require.NoError(t, err)
-	copied, err := writeCopy(io.Discard, db, filepath.Join(dir, "copy"), ranges, nil, nil)
+	copied, err := writeCopy(io.Discard, db, filepath.Join(dir, "copy"), ranges, copyOptions{})
 	require.NoError(t, err)
 	require.NoError(t, checkDB(io.Discard, db, ranges, copied, nil, ""))
 	require.NoError(t, db.Close())
@@ -316,4 +321,147 @@ func TestCopyLatest(t *testing.T) {
 	}
 	require.NoError(t, rs.PruneStores(heights+2))
 	require.Equal(t, old.Commit(), rs.Commit())
+}
+
+// makeLegacy rewrites a store into the format used before iavl v1.
+func makeLegacy(t *testing.T, path, store string) {
+	t.Helper()
+	change(t, path, func(db *leveldb.DB) {
+		prefix := storeRange(store).Start
+		tree := iavl.NewMutableTree(prefixDB{db, prefix}, 0, true, log.NewNopLogger())
+		_, err := tree.Load()
+		require.NoError(t, err)
+		legacy := new(leveldb.Batch)
+		put := func(kind byte, key, value []byte) {
+			legacy.Put(slices.Concat(prefix, []byte{kind}, key), value)
+		}
+
+		type hashed struct {
+			hash []byte
+			size int64
+		}
+		seen := map[string]int64{} // the first height that has each node
+		for h := int64(1); h <= heights; h++ {
+			at, err := tree.GetImmutable(h)
+			require.NoError(t, err)
+			exporter, err := at.Export()
+			require.NoError(t, err)
+			var stack []hashed
+			now := map[string]bool{}
+			for {
+				node, err := exporter.Next()
+				if err != nil {
+					require.ErrorIs(t, err, iavl.ErrorExportDone)
+					break
+				}
+				size := int64(1)
+				var body []byte // what follows the header, both in the node and in its hash
+				var hashedBody []byte
+				appendBytes := func(b, x []byte) []byte { return append(binary.AppendUvarint(b, uint64(len(x))), x...) }
+				if node.Height == 0 {
+					valueHash := sha256.Sum256(node.Value)
+					body = appendBytes(nil, node.Value)
+					hashedBody = appendBytes(appendBytes(nil, node.Key), valueHash[:])
+				} else {
+					left, right := stack[len(stack)-2], stack[len(stack)-1]
+					stack = stack[:len(stack)-2]
+					size = left.size + right.size
+					body = appendBytes(appendBytes(nil, left.hash), right.hash)
+					hashedBody = body
+				}
+				header := binary.AppendVarint(nil, int64(node.Height))
+				header = binary.AppendVarint(header, size)
+				header = binary.AppendVarint(header, node.Version)
+				hash := sha256.Sum256(slices.Concat(header, hashedBody))
+				put('n', hash[:], slices.Concat(appendBytes(header, node.Key), body))
+				stack = append(stack, hashed{hash[:], size})
+				now[string(hash[:])] = true
+				if _, ok := seen[string(hash[:])]; !ok {
+					seen[string(hash[:])] = h
+				}
+			}
+			exporter.Close()
+			require.Len(t, stack, 1)
+			require.Equal(t, at.Hash(), stack[0].hash)
+			height := func(h int64) []byte { return binary.BigEndian.AppendUint64(nil, uint64(h)) }
+			put('r', height(h), stack[0].hash)
+			for hash, first := range seen {
+				if !now[hash] {
+					put('o', slices.Concat(height(h-1), height(first), []byte(hash)), []byte(hash))
+					delete(seen, hash)
+				}
+			}
+		}
+
+		it := db.NewIterator(util.BytesPrefix(slices.Concat(prefix, []byte("s"))), nil)
+		for it.Next() {
+			legacy.Delete(slices.Clone(it.Key()))
+		}
+		it.Release()
+		require.NoError(t, it.Error())
+		require.NoError(t, db.Write(legacy, nil))
+	})
+}
+
+func TestDropOrphans(t *testing.T) {
+	pruning := pruningtypes.NewPruningOptions(pruningtypes.PruningNothing)
+	names := []string{"bank", "empty", "rare", "single", "swingset"}
+	dir, _ := makeNode(t, pruning)
+	src := filepath.Join(dir, "application.db")
+	makeLegacy(t, src, "bank")
+
+	// Have some history in the new format too.
+	rs, keys, db := openStore(t, dir, pruning, names...)
+	for h := range 5 {
+		rs.GetCommitKVStore(keys["bank"]).Set([]byte("k001"), fmt.Appendf(nil, "new format %d", h))
+		rs.Commit()
+	}
+	require.NoError(t, db.Close())
+
+	orphans := string(orphanRange("bank").Start)
+	want := entries(t, src, orphans)
+	require.Greater(t, len(entries(t, src, "")), len(want)+100)
+
+	dstDir := t.TempDir()
+	dst := filepath.Join(dstDir, "application.db")
+	require.NoError(t, run(io.Discard, []string{"copy", "-drop-orphans", src, dst}))
+	require.Equal(t, want, entries(t, dst, ""))
+	require.Error(t, run(io.Discard, []string{"check", "-drop-orphans", dst}))
+
+	// Every height reads the same, and new blocks give the same hashes.
+	old, oldKeys, oldDB := openStore(t, dir, pruning, names...)
+	rs, keys, db = openStore(t, dstDir, pruning, names...)
+	defer oldDB.Close()
+	defer db.Close()
+	compare := func() {
+		for h := int64(1); h <= old.LastCommitID().Version; h++ {
+			was, err := old.CacheMultiStoreWithVersion(h)
+			require.NoError(t, err)
+			is, err := rs.CacheMultiStoreWithVersion(h)
+			require.NoError(t, err)
+			for _, name := range names {
+				a, b := contents(was.GetKVStore(oldKeys[name])), contents(is.GetKVStore(keys[name]))
+				require.Equal(t, a, b, "%s at height %d", name, h)
+				require.True(t, name != "bank" || len(a) >= 20)
+			}
+		}
+	}
+	compare()
+	for i := range 40 {
+		key := fmt.Appendf(nil, "k%03d", i)
+		old.GetCommitKVStore(oldKeys["bank"]).Set(key, []byte("later"))
+		rs.GetCommitKVStore(keys["bank"]).Set(key, []byte("later"))
+		require.Equal(t, old.Commit(), rs.Commit())
+	}
+	compare()
+}
+
+func contents(store storetypes.KVStore) map[string]string {
+	all := map[string]string{}
+	it := store.Iterator(nil, nil)
+	defer it.Close()
+	for ; it.Valid(); it.Next() {
+		all[string(it.Key())] = string(it.Value())
+	}
+	return all
 }
