@@ -10,6 +10,7 @@ import (
 
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
+	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 const (
@@ -21,6 +22,13 @@ const (
 	partialSuffix = ".partial"
 )
 
+type copyOptions struct {
+	skip        []string // stores to leave out
+	latest      []string // stores to only keep the latest height of
+	dropOrphans bool     // leave out what orphanRange describes
+	blockstore  string   // optional path, to check commit infos
+}
+
 type copiedRange struct {
 	keyRange
 	*digest
@@ -31,8 +39,9 @@ type copiedRange struct {
 
 // copyDB copies every key of src to a new DB at dst, except for the stores to
 // skip. For stores in latest, it only keeps the latest height. It then reads back dst and compares it to what was read from src.
+// Orphan records are left out if dropOrphans is set.
 // The result only appears at dst once it passed all checks.
-func copyDB(out io.Writer, src, dst string, skip, latest []string, blockstore string) error {
+func copyDB(out io.Writer, src, dst string, opts copyOptions) error {
 	partial := dst + partialSuffix
 	for _, p := range []string{dst, partial} {
 		if _, err := os.Lstat(p); err == nil {
@@ -61,18 +70,18 @@ func copyDB(out io.Writer, src, dst string, skip, latest []string, blockstore st
 		}
 	}
 	fmt.Fprintf(out, "stores found: %s\n", strings.Join(found, " "))
-	for _, name := range slices.Concat(skip, latest) {
+	for _, name := range slices.Concat(opts.skip, opts.latest) {
 		if !slices.Contains(found, name) {
 			return fmt.Errorf("store not found: %q", name)
 		}
 	}
-	for _, name := range latest {
-		if slices.Contains(skip, name) {
+	for _, name := range opts.latest {
+		if slices.Contains(opts.skip, name) {
 			return fmt.Errorf("cannot both skip and keep %q", name)
 		}
 	}
 
-	copied, err := writeCopy(out, source, partial, ranges, skip, latest)
+	copied, err := writeCopy(out, source, partial, ranges, opts)
 	if err != nil {
 		return fmt.Errorf("copying: %s", err)
 	}
@@ -83,7 +92,7 @@ func copyDB(out io.Writer, src, dst string, skip, latest []string, blockstore st
 		return err
 	}
 	defer dest.Close()
-	if err := checkDB(out, dest, ranges, copied, skip, blockstore); err != nil {
+	if err := checkDB(out, dest, ranges, copied, opts.skip, opts.blockstore); err != nil {
 		return fmt.Errorf("checking %s: %s", partial, err)
 	}
 	if err := dest.Close(); err != nil {
@@ -92,7 +101,7 @@ func copyDB(out io.Writer, src, dst string, skip, latest []string, blockstore st
 	return os.Rename(partial, dst)
 }
 
-func writeCopy(out io.Writer, source *leveldb.DB, path string, ranges []keyRange, skip, latest []string) (copied []copiedRange, err error) {
+func writeCopy(out io.Writer, source *leveldb.DB, path string, ranges []keyRange, opts copyOptions) (copied []copiedRange, err error) {
 	dest, err := leveldb.OpenFile(path, &opt.Options{
 		ErrorIfExist:        true,
 		Strict:              opt.StrictAll,
@@ -134,27 +143,35 @@ func writeCopy(out io.Writer, source *leveldb.DB, path string, ranges []keyRange
 		size := 0
 		for _, r := range ranges {
 			c := copiedRange{keyRange: r, digest: newDigest()}
-			if r.Store != "" && (slices.Contains(skip, r.Store) || slices.Contains(latest, r.Store)) {
-				if slices.Contains(skip, r.Store) {
+			if r.Store != "" && (slices.Contains(opts.skip, r.Store) || slices.Contains(opts.latest, r.Store)) {
+				if slices.Contains(opts.skip, r.Store) {
 					fmt.Fprintf(out, "%-24s skipped\n", r.label())
 				}
 				copied = append(copied, c)
 				continue
 			}
-			it := source.NewIterator(&r.Range, &opt.ReadOptions{DontFillCache: true})
-			for it.Next() {
-				k, v := it.Key(), it.Value()
-				c.add(k, v)
-				batch.Put(k, v)
-				size += len(k) + len(v)
-				if size >= batchSize {
-					full <- batch
-					batch, size = <-empty, 0
-				}
+			parts := []util.Range{r.Range}
+			if r.Store != "" && opts.dropOrphans {
+				// Not even reading them saves a lot of time on an archive.
+				orphans := orphanRange(r.Store)
+				parts = []util.Range{{Start: r.Start, Limit: orphans.Start}, {Start: orphans.Limit, Limit: r.Limit}}
 			}
-			it.Release()
-			if err := it.Error(); err != nil {
-				return fmt.Errorf("reading %s: %s", r.label(), err)
+			for _, part := range parts {
+				it := source.NewIterator(&part, &opt.ReadOptions{DontFillCache: true})
+				for it.Next() {
+					k, v := it.Key(), it.Value()
+					c.add(k, v)
+					batch.Put(k, v)
+					size += len(k) + len(v)
+					if size >= batchSize {
+						full <- batch
+						batch, size = <-empty, 0
+					}
+				}
+				it.Release()
+				if err := it.Error(); err != nil {
+					return fmt.Errorf("reading %s: %s", r.label(), err)
+				}
 			}
 			if r.Store != "" || c.Entries > 0 {
 				fmt.Fprintf(out, "%-24s copied %d entries, %d bytes\n", r.label(), c.Entries, c.Bytes)
@@ -169,7 +186,7 @@ func writeCopy(out io.Writer, source *leveldb.DB, path string, ranges []keyRange
 	}
 
 	for i, c := range copied {
-		if c.Store == "" || !slices.Contains(latest, c.Store) {
+		if c.Store == "" || !slices.Contains(opts.latest, c.Store) {
 			continue
 		}
 		n, err := copyLatest(source, dest, c.Store)

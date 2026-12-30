@@ -35,6 +35,15 @@ func storeRange(name string) util.Range {
 	return *util.BytesPrefix([]byte(storePrefix + name + "/"))
 }
 
+// orphanRange is where versions of iavl before v1 recorded which nodes each
+// height made obsolete, as o<last version><first version><hash>. It only serves
+// to prune these heights. Newer versions do not add any, and only delete them
+// when pruning past the last such height, which archive nodes never do.
+// See https://github.com/cosmos/iavl/issues/647
+func orphanRange(store string) util.Range {
+	return *util.BytesPrefix([]byte(storePrefix + store + "/o"))
+}
+
 // openReadOnly opens a DB such that corruption is reported instead of skipped.
 func openReadOnly(path string) (*leveldb.DB, error) {
 	if _, err := os.Stat(path); err != nil {
