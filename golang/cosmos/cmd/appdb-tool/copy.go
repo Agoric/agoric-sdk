@@ -24,12 +24,15 @@ const (
 type copiedRange struct {
 	keyRange
 	*digest
+	// latest is how many entries the store has if only its latest height was
+	// kept, in which case there is no digest to compare.
+	latest int64
 }
 
 // copyDB copies every key of src to a new DB at dst, except for the stores to
-// skip. It then reads back dst and compares it to what was read from src.
+// skip. For stores in latest, it only keeps the latest height. It then reads back dst and compares it to what was read from src.
 // The result only appears at dst once it passed all checks.
-func copyDB(out io.Writer, src, dst string, skip []string, blockstore string) error {
+func copyDB(out io.Writer, src, dst string, skip, latest []string, blockstore string) error {
 	partial := dst + partialSuffix
 	for _, p := range []string{dst, partial} {
 		if _, err := os.Lstat(p); err == nil {
@@ -58,13 +61,18 @@ func copyDB(out io.Writer, src, dst string, skip []string, blockstore string) er
 		}
 	}
 	fmt.Fprintf(out, "stores found: %s\n", strings.Join(found, " "))
-	for _, name := range skip {
+	for _, name := range slices.Concat(skip, latest) {
 		if !slices.Contains(found, name) {
 			return fmt.Errorf("store not found: %q", name)
 		}
 	}
+	for _, name := range latest {
+		if slices.Contains(skip, name) {
+			return fmt.Errorf("cannot both skip and keep %q", name)
+		}
+	}
 
-	copied, err := writeCopy(out, source, partial, ranges, skip)
+	copied, err := writeCopy(out, source, partial, ranges, skip, latest)
 	if err != nil {
 		return fmt.Errorf("copying: %s", err)
 	}
@@ -84,7 +92,7 @@ func copyDB(out io.Writer, src, dst string, skip []string, blockstore string) er
 	return os.Rename(partial, dst)
 }
 
-func writeCopy(out io.Writer, source *leveldb.DB, path string, ranges []keyRange, skip []string) (copied []copiedRange, err error) {
+func writeCopy(out io.Writer, source *leveldb.DB, path string, ranges []keyRange, skip, latest []string) (copied []copiedRange, err error) {
 	dest, err := leveldb.OpenFile(path, &opt.Options{
 		ErrorIfExist:        true,
 		Strict:              opt.StrictAll,
@@ -126,8 +134,10 @@ func writeCopy(out io.Writer, source *leveldb.DB, path string, ranges []keyRange
 		size := 0
 		for _, r := range ranges {
 			c := copiedRange{keyRange: r, digest: newDigest()}
-			if r.Store != "" && slices.Contains(skip, r.Store) {
-				fmt.Fprintf(out, "%-24s skipped\n", r.label())
+			if r.Store != "" && (slices.Contains(skip, r.Store) || slices.Contains(latest, r.Store)) {
+				if slices.Contains(skip, r.Store) {
+					fmt.Fprintf(out, "%-24s skipped\n", r.label())
+				}
 				copied = append(copied, c)
 				continue
 			}
@@ -156,6 +166,18 @@ func writeCopy(out io.Writer, source *leveldb.DB, path string, ranges []keyRange
 	}()
 	if err := errors.Join(readErr, <-written); err != nil {
 		return nil, err
+	}
+
+	for i, c := range copied {
+		if c.Store == "" || !slices.Contains(latest, c.Store) {
+			continue
+		}
+		n, err := copyLatest(source, dest, c.Store)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %s", c.Store, err)
+		}
+		fmt.Fprintf(out, "%-24s kept the latest height only, %d entries\n", c.Store, n)
+		copied[i].latest = n
 	}
 	return copied, nil
 }
