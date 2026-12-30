@@ -104,6 +104,12 @@ func checkDB(out io.Writer, db *leveldb.DB, ranges []keyRange, copied []copiedRa
 				if d.Entries != 0 {
 					err = fmt.Errorf("has %d entries but should be absent", d.Entries)
 				}
+			case copied != nil && copied[i].latest > 0:
+				// checkLatest makes sure that the latest root is there. If it
+				// dates from an earlier height, that one has a root too.
+				if d.Entries != copied[i].latest {
+					err = fmt.Errorf("has %d entries, expected %d", d.Entries, copied[i].latest)
+				}
 			case copied != nil:
 				want := copied[i]
 				if d.Entries != want.Entries || d.sum() != want.sum() {

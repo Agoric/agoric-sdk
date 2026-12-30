@@ -170,9 +170,9 @@ func TestCopyRefuses(t *testing.T) {
 	dir, _ := makeNode(t, pruningtypes.NewPruningOptions(pruningtypes.PruningNothing))
 	src := filepath.Join(dir, "application.db")
 	dst := filepath.Join(t.TempDir(), "copy.db")
-	require.ErrorContains(t, copyDB(io.Discard, src, dst, []string{"swingsets"}, ""), "not found")
+	require.ErrorContains(t, copyDB(io.Discard, src, dst, []string{"swingsets"}, nil, ""), "not found")
 	require.NoError(t, os.Mkdir(dst+partialSuffix, 0o755))
-	require.ErrorContains(t, copyDB(io.Discard, src, dst, nil, ""), "already exists")
+	require.ErrorContains(t, copyDB(io.Discard, src, dst, nil, nil, ""), "already exists")
 	require.NoDirExists(t, dst)
 }
 
@@ -222,7 +222,7 @@ func TestCheckComparesToSource(t *testing.T) {
 	require.NoError(t, err)
 	ranges, err := findRanges(db)
 	require.NoError(t, err)
-	copied, err := writeCopy(io.Discard, db, filepath.Join(dir, "copy"), ranges, nil)
+	copied, err := writeCopy(io.Discard, db, filepath.Join(dir, "copy"), ranges, nil, nil)
 	require.NoError(t, err)
 	require.NoError(t, checkDB(io.Discard, db, ranges, copied, nil, ""))
 	require.NoError(t, db.Close())
@@ -261,4 +261,59 @@ func TestCheckReportsMissingData(t *testing.T) {
 	require.Regexp(t, `dropped +no data at all for 5 listed heights \(between 5 and 9\)`, out.String())
 	require.Regexp(t, `bank +no root for 2 listed heights \(between 12 and 14\)`, out.String())
 	require.NotContains(t, out.String(), "mem_capability")
+}
+
+func TestCopyLatest(t *testing.T) {
+	pruning := pruningtypes.NewPruningOptions(pruningtypes.PruningNothing)
+	names := []string{"bank", "empty", "rare", "single", "swingset"}
+	dir, appHash := makeNode(t, pruning)
+	dstDir := t.TempDir()
+	dst := filepath.Join(dstDir, "application.db")
+	var out bytes.Buffer
+	// These cover an ordinary root, an empty tree, a leaf from an earlier
+	// height, and an unchanged root.
+	require.NoError(t, run(&out, []string{
+		"copy", "-latest", "swingset,empty,single,rare", "-blockstore", filepath.Join(dir, "blockstore.db"),
+		filepath.Join(dir, "application.db"), dst,
+	}))
+	t.Log(out.String())
+	for name, roots := range map[string]string{
+		"swingset": `1 roots match \(heights 30 to 30\)`,
+		"empty":    `1 roots match \(heights 30 to 30\)`,
+		"rare":     `2 roots match \(heights 21 to 30\)`,
+		"single":   `2 roots match \(heights 5 to 30\)`,
+	} {
+		require.Regexp(t, name+" +"+roots, out.String())
+	}
+	require.Contains(t, out.String(), "bank                     30 roots match")
+
+	// The SDK refuses to read an earlier height if any store lacks it, but
+	// can do so once these stores are gone from the software.
+	rs, keys, db := openStore(t, dstDir, pruning, names...)
+	_, err := rs.CacheMultiStoreWithVersion(10)
+	require.ErrorContains(t, err, "version does not exist")
+	require.NoError(t, db.Close())
+	rs, _, db = openStore(t, dstDir, pruning, "bank")
+	_, err = rs.CacheMultiStoreWithVersion(10)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	// A node that still has all stores can continue, with the same results.
+	old, oldKeys, oldDB := openStore(t, dir, pruning, names...)
+	rs, keys, db = openStore(t, dstDir, pruning, names...)
+	defer oldDB.Close()
+	defer db.Close()
+	require.Equal(t, appHash, rs.LastCommitID().Hash)
+	for range 5 {
+		for _, name := range names {
+			for i := range 10 {
+				key, value := fmt.Appendf(nil, "k%03d", i*5), fmt.Appendf(nil, "after %d", old.LastCommitID().Version)
+				old.GetCommitKVStore(oldKeys[name]).Set(key, value)
+				rs.GetCommitKVStore(keys[name]).Set(key, value)
+			}
+		}
+		require.Equal(t, old.Commit(), rs.Commit())
+	}
+	require.NoError(t, rs.PruneStores(heights+2))
+	require.Equal(t, old.Commit(), rs.Commit())
 }
