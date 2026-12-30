@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -179,6 +180,81 @@ func TestCopyRefuses(t *testing.T) {
 	require.NoError(t, os.Mkdir(dst+partialSuffix, 0o755))
 	require.ErrorContains(t, copyDB(io.Discard, src, dst, copyOptions{}), "already exists")
 	require.NoDirExists(t, dst)
+	require.NoError(t, os.Remove(dst+partialSuffix))
+
+	// Only the same copy can be continued.
+	failed := errors.New("interrupted")
+	orphans := copyOptions{skip: []string{"swingset"}, dropOrphans: true}
+	interrupted := orphans
+	interrupted.onCheckpoint = func() error { return failed }
+	require.ErrorContains(t, copyDB(io.Discard, src, dst, interrupted), failed.Error())
+	require.ErrorContains(t, copyDB(io.Discard, src, dst, copyOptions{skip: orphans.skip}), "other options")
+	change(t, src, func(*leveldb.DB) {}) // even without any write
+	require.ErrorContains(t, copyDB(io.Discard, src, dst, orphans), "source is different")
+	require.NoDirExists(t, dst)
+}
+
+// Interrupt a copy at each checkpoint, as if the machine had crashed later on.
+func TestResume(t *testing.T) {
+	pruning := pruningtypes.NewPruningOptions(pruningtypes.PruningNothing)
+	dir, _ := makeNode(t, pruning)
+	src := filepath.Join(dir, "application.db")
+	makeLegacy(t, src, "bank")
+	// Follow the orphans with new nodes that are large enough for a checkpoint,
+	// so that there is one on each side of the dropped part.
+	const checkpointSize = 20_000
+	rs, keys, db := openStore(t, dir, pruning, "bank", "empty", "rare", "single", "swingset")
+	for i := range 3 {
+		rs.GetCommitKVStore(keys["bank"]).Set(fmt.Appendf(nil, "k%03d", i), make([]byte, checkpointSize))
+		rs.Commit()
+	}
+	require.NoError(t, db.Close())
+	opts := copyOptions{skip: []string{"single"}, latest: []string{"swingset", "rare"}, dropOrphans: true}
+	opts.checkpointSize = checkpointSize
+	whole := filepath.Join(t.TempDir(), "whole.db")
+	checkpoints := 0
+	counted := opts
+	counted.onCheckpoint = func() error { checkpoints++; return nil }
+	require.NoError(t, copyDB(io.Discard, src, whole, counted))
+	require.Greater(t, checkpoints, 10)
+	require.NoFileExists(t, filepath.Join(whole, progressFile))
+	want := entries(t, whole, "")
+
+	for i := 2; i <= checkpoints; i++ {
+		// Stop at checkpoint i, but with the progress file from the one before.
+		// The DB is then ahead, as after a crash.
+		image := filepath.Join(t.TempDir(), "copy.db")
+		progressPath := filepath.Join(image+partialSuffix, progressFile)
+		interrupted := opts
+		n := 0
+		var previous []byte
+		interrupted.onCheckpoint = func() (err error) {
+			if n++; n == i {
+				return errors.New("interrupted")
+			}
+			previous, err = os.ReadFile(progressPath)
+			return err
+		}
+		require.ErrorContains(t, copyDB(io.Discard, src, image, interrupted), "interrupted")
+		require.NoError(t, os.WriteFile(progressPath, previous, 0o600))
+
+		// Writes after the last flush can be damaged.
+		change(t, image+partialSuffix, func(db *leveldb.DB) {
+			require.NoError(t, db.Put([]byte("s/k:swingset/s\xff"), []byte("left over"), nil))
+			require.NoError(t, db.Put([]byte("zzz"), bytes.Repeat([]byte("lost"), 100), nil))
+		})
+		journals, err := filepath.Glob(filepath.Join(image+partialSuffix, "*.log"))
+		require.NoError(t, err)
+		require.Len(t, journals, 1)
+		info, err := os.Stat(journals[0])
+		require.NoError(t, err)
+		require.NoError(t, os.Truncate(journals[0], info.Size()-50))
+
+		var out bytes.Buffer
+		require.NoError(t, copyDB(&out, src, image, opts), "checkpoint %d", i)
+		require.Contains(t, out.String(), "continuing")
+		require.Equal(t, want, entries(t, image, ""), "checkpoint %d", i)
+	}
 }
 
 func TestCheckFindsDamage(t *testing.T) {
@@ -227,7 +303,7 @@ func TestCheckComparesToSource(t *testing.T) {
 	require.NoError(t, err)
 	ranges, err := findRanges(db)
 	require.NoError(t, err)
-	copied, err := writeCopy(io.Discard, db, filepath.Join(dir, "copy"), ranges, copyOptions{})
+	copied, err := writeCopy(io.Discard, db, t.TempDir(), ranges, copyOptions{}, newProgress("", copyOptions{}))
 	require.NoError(t, err)
 	require.NoError(t, checkDB(io.Discard, db, ranges, copied, nil, ""))
 	require.NoError(t, db.Close())

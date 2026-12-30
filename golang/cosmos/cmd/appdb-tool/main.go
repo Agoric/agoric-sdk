@@ -23,6 +23,8 @@ const usage = `Usage:
   appdb-tool copy [-skip STORE,...] [-latest STORE,...] [-drop-orphans]
                   [-blockstore DB] SOURCE DEST
       Copy SOURCE to DEST without the skipped stores, then check DEST.
+      DEST only appears once it passed all checks. If interrupted, run the
+      same command again to continue. To start over, delete DEST.partial.
       Stores given to -latest only keep their latest height. Software that
       still has these stores can run on DEST, but it cannot query any store at
       earlier heights.
@@ -68,7 +70,7 @@ func run(out io.Writer, args []string) error {
 	case args[0] == "list" && flags.NArg() == 1 && flags.NFlag() == 0:
 		return list(out, flags.Arg(0))
 	case args[0] == "copy" && flags.NArg() == 2:
-		return copyDB(out, flags.Arg(0), flags.Arg(1), copyOptions{skip, latest, *dropOrphans, *blockstore})
+		return copyDB(out, flags.Arg(0), flags.Arg(1), copyOptions{skip: skip, latest: latest, dropOrphans: *dropOrphans, blockstore: *blockstore})
 	case args[0] == "check" && flags.NArg() == 1:
 		db, err := openReadOnly(flags.Arg(0))
 		if err != nil {
