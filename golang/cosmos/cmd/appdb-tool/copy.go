@@ -1,0 +1,161 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/opt"
+)
+
+const (
+	// goleveldb's default of 2 MiB per table makes millions of files for an
+	// archive, and it slows down as the number of tables grows.
+	tableSize = 64 * opt.MiB
+	batchSize = 4 * opt.MiB
+	// partialSuffix marks a destination that is incomplete or not checked yet.
+	partialSuffix = ".partial"
+)
+
+type copiedRange struct {
+	keyRange
+	*digest
+}
+
+// copyDB copies every key of src to a new DB at dst, except for the stores to
+// skip. It then reads back dst and compares it to what was read from src.
+// The result only appears at dst once it passed all checks.
+func copyDB(out io.Writer, src, dst string, skip []string, blockstore string) error {
+	partial := dst + partialSuffix
+	for _, p := range []string{dst, partial} {
+		if _, err := os.Lstat(p); err == nil {
+			return fmt.Errorf("%s already exists", p)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+
+	source, err := openReadOnly(src)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	ranges, err := findRanges(source)
+	if err != nil {
+		return err
+	}
+
+	// A skip list means unknown stores are kept. Reject names that match
+	// nothing, since a typo would otherwise silently keep the store.
+	var found []string
+	for _, r := range ranges {
+		if r.Store != "" {
+			found = append(found, r.Store)
+		}
+	}
+	fmt.Fprintf(out, "stores found: %s\n", strings.Join(found, " "))
+	for _, name := range skip {
+		if !slices.Contains(found, name) {
+			return fmt.Errorf("store not found: %q", name)
+		}
+	}
+
+	copied, err := writeCopy(out, source, partial, ranges, skip)
+	if err != nil {
+		return fmt.Errorf("copying: %s", err)
+	}
+
+	fmt.Fprintln(out, "checking the copy")
+	dest, err := openReadOnly(partial)
+	if err != nil {
+		return err
+	}
+	defer dest.Close()
+	if err := checkDB(out, dest, ranges, copied, skip, blockstore); err != nil {
+		return fmt.Errorf("checking %s: %s", partial, err)
+	}
+	if err := dest.Close(); err != nil {
+		return err
+	}
+	return os.Rename(partial, dst)
+}
+
+func writeCopy(out io.Writer, source *leveldb.DB, path string, ranges []keyRange, skip []string) (copied []copiedRange, err error) {
+	dest, err := leveldb.OpenFile(path, &opt.Options{
+		ErrorIfExist:        true,
+		Strict:              opt.StrictAll,
+		WriteBuffer:         tableSize,
+		CompactionTableSize: tableSize,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, dest.Close()) }()
+
+	// Read and write at the same time, recycling the batches.
+	full := make(chan *leveldb.Batch, 4)
+	empty := make(chan *leveldb.Batch, cap(full)+2)
+	for range cap(empty) {
+		empty <- leveldb.MakeBatch(batchSize + batchSize/4)
+	}
+	written := make(chan error, 1)
+	go func() {
+		var failed error
+		for b := range full {
+			if failed == nil {
+				failed = dest.Write(b, nil)
+			}
+			b.Reset()
+			empty <- b
+		}
+		if failed == nil {
+			// Flush the journal to disk.
+			last := new(leveldb.Batch)
+			failed = dest.Write(last, &opt.WriteOptions{Sync: true})
+		}
+		written <- failed
+	}()
+
+	readErr := func() error {
+		defer close(full)
+		batch := <-empty
+		size := 0
+		for _, r := range ranges {
+			c := copiedRange{keyRange: r, digest: newDigest()}
+			if r.Store != "" && slices.Contains(skip, r.Store) {
+				fmt.Fprintf(out, "%-24s skipped\n", r.label())
+				copied = append(copied, c)
+				continue
+			}
+			it := source.NewIterator(&r.Range, &opt.ReadOptions{DontFillCache: true})
+			for it.Next() {
+				k, v := it.Key(), it.Value()
+				c.add(k, v)
+				batch.Put(k, v)
+				size += len(k) + len(v)
+				if size >= batchSize {
+					full <- batch
+					batch, size = <-empty, 0
+				}
+			}
+			it.Release()
+			if err := it.Error(); err != nil {
+				return fmt.Errorf("reading %s: %s", r.label(), err)
+			}
+			if r.Store != "" || c.Entries > 0 {
+				fmt.Fprintf(out, "%-24s copied %d entries, %d bytes\n", r.label(), c.Entries, c.Bytes)
+			}
+			copied = append(copied, c)
+		}
+		full <- batch
+		return nil
+	}()
+	if err := errors.Join(readErr, <-written); err != nil {
+		return nil, err
+	}
+	return copied, nil
+}
