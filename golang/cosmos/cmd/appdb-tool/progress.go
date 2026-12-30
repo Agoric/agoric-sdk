@@ -16,6 +16,7 @@ import (
 
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
+	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 const (
@@ -175,20 +176,21 @@ func sourceID(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// clearStore removes what an interrupted copyLatest left behind.
-func clearStore(db *leveldb.DB, name string) error {
-	r := storeRange(name)
+// clearRange deletes all entries in a range, and returns how many there were.
+func clearRange(db *leveldb.DB, r util.Range) (int, error) {
 	it := db.NewIterator(&r, &opt.ReadOptions{DontFillCache: true})
 	defer it.Release()
 	batch := new(leveldb.Batch)
+	n := 0
 	for it.Next() {
 		batch.Delete(it.Key())
+		n++
 		if batch.Len() >= 10_000 {
 			if err := db.Write(batch, nil); err != nil {
-				return err
+				return n, err
 			}
 			batch.Reset()
 		}
 	}
-	return errors.Join(it.Error(), db.Write(batch, nil))
+	return n, errors.Join(it.Error(), db.Write(batch, nil))
 }

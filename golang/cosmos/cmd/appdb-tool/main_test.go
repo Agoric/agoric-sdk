@@ -433,7 +433,6 @@ func makeLegacy(t *testing.T, path, store string) {
 				size := int64(1)
 				var body []byte // what follows the header, both in the node and in its hash
 				var hashedBody []byte
-				appendBytes := func(b, x []byte) []byte { return append(binary.AppendUvarint(b, uint64(len(x))), x...) }
 				if node.Height == 0 {
 					valueHash := sha256.Sum256(node.Value)
 					body = appendBytes(nil, node.Value)
@@ -540,4 +539,8 @@ func contents(store storetypes.KVStore) map[string]string {
 		all[string(it.Key())] = string(it.Value())
 	}
 	return all
+}
+
+func appendBytes(b, x []byte) []byte {
+	return append(binary.AppendUvarint(b, uint64(len(x))), x...)
 }
