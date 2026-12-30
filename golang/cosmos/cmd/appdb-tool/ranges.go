@@ -53,6 +53,7 @@ func openReadOnly(path string) (*leveldb.DB, error) {
 		ReadOnly:               true,
 		ErrorIfMissing:         true,
 		Strict:                 opt.StrictAll,
+		Filter:                 tableFilter,
 		OpenFilesCacheCapacity: 1024,
 		BlockCacheCapacity:     256 * opt.MiB,
 	})

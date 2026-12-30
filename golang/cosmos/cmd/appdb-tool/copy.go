@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/filter"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	"github.com/syndtr/goleveldb/leveldb/util"
 )
@@ -25,6 +26,10 @@ const (
 	// checkpointSize is how much to copy between checkpoints.
 	checkpointSize = 4 * opt.GiB
 )
+
+// tableFilter is what cosmos-db uses. Tables written without it still work, but
+// a node could not skip them when looking for a key that they do not have.
+var tableFilter = filter.NewBloomFilter(10)
 
 type copyOptions struct {
 	skip        []string // stores to leave out
@@ -150,6 +155,7 @@ func writeCopy(out io.Writer, source *leveldb.DB, path string, ranges []keyRange
 		// A crash can leave a damaged journal. Dropping the bad parts is fine,
 		// since checkpoints do not rely on it.
 		Strict:              opt.StrictAll &^ opt.StrictJournal,
+		Filter:              tableFilter,
 		WriteBuffer:         tableSize,
 		CompactionTableSize: tableSize,
 	})
