@@ -98,15 +98,13 @@ func run(out io.Writer, args []string) error {
 		}
 		defer db.Close()
 		if *sourceFlag != "" {
-			source, err := openReadOnly(*sourceFlag)
-			if err != nil {
-				return err
-			}
-			defer source.Close()
-			return checkSource(out, source, db, copyOptions{skip: skip, dropOrphans: *dropOrphans, blockstore: *blockstore})
+			return checkSource(out, *sourceFlag, db, copyOptions{skip: skip, dropOrphans: *dropOrphans, blockstore: *blockstore})
 		}
 		ranges, err := findRanges(db)
 		if err != nil {
+			return err
+		}
+		if ranges, err = splitRanges(flags.Arg(0), ranges); err != nil {
 			return err
 		}
 		return checkDB(out, db, ranges, nil, skip, *blockstore)

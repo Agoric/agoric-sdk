@@ -17,6 +17,7 @@ import (
 	"github.com/cosmos/iavl"
 	"github.com/stretchr/testify/require"
 	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/opt"
 	"github.com/syndtr/goleveldb/leveldb/util"
 
 	"cosmossdk.io/log"
@@ -315,6 +316,76 @@ func TestCheckComparesToSource(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 	require.ErrorContains(t, checkDB(io.Discard, db, ranges, copied, nil, ""), "bank: copy differs")
+}
+
+// Run all tests with several parts per store.
+func init() { partSize = 4 * opt.KiB }
+
+func TestSplitRanges(t *testing.T) {
+	_, path := makeDropSource(t)
+	db, err := openReadOnly(path)
+	require.NoError(t, err)
+	defer db.Close()
+	ranges, err := findRanges(db)
+	require.NoError(t, err)
+	parts, err := splitRanges(path, ranges)
+	require.NoError(t, err)
+	require.Greater(t, len(parts), len(ranges)+3)
+
+	// Putting them back together gives the same ranges.
+	var joined []keyRange
+	for _, p := range parts {
+		if n := len(joined); n > 0 && joined[n-1].Store == p.Store {
+			require.Equal(t, joined[n-1].Limit, p.Start)
+			require.Less(t, string(p.Start), string(append(p.Limit, 0xff)))
+			joined[n-1].Limit = p.Limit
+		} else {
+			joined = append(joined, p)
+		}
+	}
+	require.Equal(t, ranges, joined)
+
+	// So does leaving out orphans from each part.
+	opts := copyOptions{dropOrphans: true}
+	for _, r := range ranges {
+		if r.Store == "" {
+			continue
+		}
+		cut := append(orphanRange(r.Store).Start, 'x') // in the middle of them
+		var kept []util.Range
+		for _, part := range []util.Range{{Start: r.Start, Limit: cut}, {Start: cut, Limit: r.Limit}} {
+			kept = append(kept, opts.kept(keyRange{r.Store, part})...)
+		}
+		require.Equal(t, opts.kept(r), kept)
+	}
+}
+
+// Reading stores in parts must not change what is checked, or what is found.
+func TestCheckInParts(t *testing.T) {
+	_, path := makeDropSource(t)
+	check := func(size uint64) (string, error) {
+		defer func(was uint64) { partSize = was }(partSize)
+		partSize = size
+		var out bytes.Buffer
+		err := run(&out, []string{"check", "-source", path, path})
+		return out.String(), err
+	}
+	whole, err := check(1 << 40)
+	require.NoError(t, err)
+	parts, err := check(4 * opt.KiB)
+	require.NoError(t, err)
+	require.Equal(t, whole, parts)
+	require.Contains(t, whole, fmt.Sprintf("%d roots match (heights 1 to %d)", heights, heights))
+
+	// The last root of a store is not in its first part.
+	change(t, path, func(db *leveldb.DB) {
+		prefix := storeRange("swingset").Start
+		previous, err := db.Get(slices.Concat(prefix, nodeKey(heights-1, 1)), nil)
+		require.NoError(t, err)
+		require.NoError(t, db.Put(slices.Concat(prefix, nodeKey(heights, 1)), previous, nil))
+	})
+	_, err = check(4 * opt.KiB)
+	require.ErrorContains(t, err, fmt.Sprintf("swingset: root at height %d", heights))
 }
 
 // A store that was dropped along with its data still shows up in the report.

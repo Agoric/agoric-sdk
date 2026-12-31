@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	"github.com/syndtr/goleveldb/leveldb"
@@ -23,7 +24,10 @@ import (
 	storetypes "cosmossdk.io/store/types"
 )
 
-const latestVersionKey = "s/latest"
+const (
+	latestVersionKey = "s/latest"
+	meterInterval    = time.Minute
+)
 
 func commitInfoKey(version int64) []byte { return fmt.Appendf(nil, "s/%d", version) }
 
@@ -57,6 +61,21 @@ type rootStats struct {
 	heights  heightSet // of the matched roots
 }
 
+func (s *rootStats) merge(o rootStats) {
+	if s.matched == 0 || o.matched > 0 && o.first < s.first {
+		s.first = o.first
+	}
+	s.last = max(s.last, o.last)
+	s.matched += o.matched
+	s.unlisted += o.unlisted
+	if len(s.heights) < len(o.heights) {
+		s.heights, o.heights = o.heights, s.heights
+	}
+	for i, word := range o.heights {
+		s.heights[i] |= word
+	}
+}
+
 // A heightSet has one bit per height, so a few MB for a long-lived chain.
 type heightSet []uint64
 
@@ -84,14 +103,12 @@ func (s heightSet) has(height int64) bool {
 // It reports stores that commit infos list at heights without a root. That is
 // not an error, since pruning removes roots but keeps commit infos.
 //
-// It does not check tree nodes other than the roots.
+// It does not check tree nodes other than the roots. There can be several
+// ranges per store, see splitRanges.
 func checkDB(out io.Writer, db *leveldb.DB, ranges []keyRange, copied []copiedRange, skip []string, blockstore string) error {
 	errs := make([]error, len(ranges))
 	stats := make([]rootStats, len(ranges))
-	progress, err := startMeter(out, db, "checked", ranges, func(r keyRange) []util.Range { return []util.Range{r.Range} })
-	if err != nil {
-		return err
-	}
+	progress := startMeter(out, meterInterval, "checked", len(ranges))
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, max(2, runtime.GOMAXPROCS(0)/2))
 	for i, r := range ranges {
@@ -100,7 +117,8 @@ func checkDB(out io.Writer, db *leveldb.DB, ranges []keyRange, copied []copiedRa
 			defer wg.Done()
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			d, s, err := checkRange(db, r, progress.tasks[i])
+			defer progress.done.Add(1)
+			d, s, err := checkRange(db, r)
 			stats[i] = s
 			switch {
 			case err != nil:
@@ -130,13 +148,19 @@ func checkDB(out io.Writer, db *leveldb.DB, ranges []keyRange, copied []copiedRa
 	progress.finish()
 
 	roots := map[string]heightSet{}
-	for i, r := range ranges {
-		if r.Store == "" {
+	for start, end := 0, 0; start < len(ranges); start = end {
+		store, failed := ranges[start].Store, false
+		var s rootStats
+		for end = start; end < len(ranges) && ranges[end].Store == store; end++ {
+			s.merge(stats[end])
+			failed = failed || errs[end] != nil
+		}
+		if store == "" {
 			continue
 		}
-		roots[r.Store] = stats[i].heights
-		if s := stats[i]; r.Store != "" && !slices.Contains(skip, r.Store) && errs[i] == nil {
-			fmt.Fprintf(out, "%-24s %d roots match (heights %d to %d)", r.Store, s.matched, s.first, s.last)
+		roots[store] = s.heights
+		if !slices.Contains(skip, store) && !failed {
+			fmt.Fprintf(out, "%-24s %d roots match (heights %d to %d)", store, s.matched, s.first, s.last)
 			if s.unlisted > 0 {
 				fmt.Fprintf(out, ", %d roots not in any commit info", s.unlisted)
 			}
@@ -149,7 +173,12 @@ func checkDB(out io.Writer, db *leveldb.DB, ranges []keyRange, copied []copiedRa
 
 // checkSource does the same checks, after reading the DB that this one was made
 // from. Both must have the same entries, except for what opts leaves out.
-func checkSource(out io.Writer, source, db *leveldb.DB, opts copyOptions) error {
+func checkSource(out io.Writer, path string, db *leveldb.DB, opts copyOptions) error {
+	source, err := openReadOnly(path)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
 	ranges, err := findRanges(source)
 	if err != nil {
 		return err
@@ -157,12 +186,12 @@ func checkSource(out io.Writer, source, db *leveldb.DB, opts copyOptions) error 
 	if err := checkNames(out, ranges, opts.skip); err != nil {
 		return err
 	}
-	expected := make([]copiedRange, len(ranges))
-	errs := make([]error, len(ranges))
-	progress, err := startMeter(out, source, "read from the source", ranges, opts.kept)
-	if err != nil {
+	if ranges, err = splitRanges(path, ranges); err != nil {
 		return err
 	}
+	expected := make([]copiedRange, len(ranges))
+	errs := make([]error, len(ranges))
+	progress := startMeter(out, meterInterval, "read from the source", len(ranges))
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, max(2, runtime.GOMAXPROCS(0)/2))
 	for i, r := range ranges {
@@ -172,13 +201,11 @@ func checkSource(out io.Writer, source, db *leveldb.DB, opts copyOptions) error 
 			defer wg.Done()
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			task := progress.tasks[i]
-			defer task.done.Store(true)
-			for _, part := range task.parts {
+			defer progress.done.Add(1)
+			for _, part := range opts.kept(r) {
 				it := source.NewIterator(&part, &opt.ReadOptions{DontFillCache: true})
 				for it.Next() {
 					expected[i].add(it.Key(), it.Value())
-					task.at(it.Key())
 				}
 				it.Release()
 				if err := it.Error(); err != nil {
@@ -241,21 +268,20 @@ func checkLatest(out io.Writer, db *leveldb.DB, skip []string) error {
 	return nil
 }
 
-func checkRange(db *leveldb.DB, r keyRange, task *meterTask) (*digest, rootStats, error) {
-	defer task.done.Store(true)
+func checkRange(db *leveldb.DB, r keyRange) (*digest, rootStats, error) {
 	d := newDigest()
 	var s rootStats
-	roots := rootResolver{db: db, prefix: r.Start}
+	prefix := storeRange(r.Store).Start
+	roots := rootResolver{db: db, prefix: prefix}
 	it := db.NewIterator(&r.Range, &opt.ReadOptions{DontFillCache: true})
 	defer it.Release()
 	for it.Next() {
 		k, v := it.Key(), it.Value()
 		d.add(k, v)
-		task.at(k)
 		if r.Store == "" {
 			continue
 		}
-		version, ok := rootVersion(k[len(r.Start):])
+		version, ok := rootVersion(k[len(prefix):])
 		if !ok {
 			continue
 		}
@@ -272,7 +298,7 @@ func checkRange(db *leveldb.DB, r keyRange, task *meterTask) (*digest, rootStats
 			s.unlisted++
 			continue
 		}
-		got, err := roots.hash(k[len(r.Start):], v)
+		got, err := roots.hash(k[len(prefix):], v)
 		if err != nil {
 			return nil, s, fmt.Errorf("root at height %d: %s", version, err)
 		}

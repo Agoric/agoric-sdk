@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 
 	"github.com/syndtr/goleveldb/leveldb/comparer"
 	"github.com/syndtr/goleveldb/leveldb/journal"
@@ -311,4 +313,40 @@ func linkDB(src, dst string, drop []util.Range) (kept, dropped int, err error) {
 		return 0, 0, err
 	}
 	return kept, dropped, syncDir(dst)
+}
+
+// partSize is how much data to read in one go, on disk. Checks read several
+// parts at the same time, or the largest store would determine how long they take.
+var partSize uint64 = 8 << 30
+
+// splitRanges cuts ranges into parts of about partSize, at the start of tables.
+func splitRanges(dir string, ranges []keyRange) ([]keyRange, error) {
+	m, err := readManifest(dir)
+	if err != nil {
+		return nil, err
+	}
+	tables := slices.SortedFunc(maps.Values(m.tables), func(a, b table) int {
+		return bytes.Compare(userKey(a.first), userKey(b.first))
+	})
+	var cuts [][]byte
+	size := uint64(0)
+	for _, t := range tables {
+		if size >= partSize {
+			cuts = append(cuts, userKey(t.first))
+			size = 0
+		}
+		size += t.size
+	}
+
+	var parts []keyRange
+	for _, r := range ranges {
+		for _, cut := range cuts {
+			if bytes.Compare(cut, r.Start) > 0 && (r.Limit == nil || bytes.Compare(cut, r.Limit) < 0) {
+				parts = append(parts, keyRange{r.Store, util.Range{Start: r.Start, Limit: cut}})
+				r.Start = cut
+			}
+		}
+		parts = append(parts, r)
+	}
+	return parts, nil
 }
