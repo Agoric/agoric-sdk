@@ -1,6 +1,7 @@
 package gaia
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/cosmos-sdk/types/module"
 
+	storetypes "cosmossdk.io/store/types"
 	upgradetypes "cosmossdk.io/x/upgrade/types"
 	paramstypes "github.com/cosmos/cosmos-sdk/x/params/types"
 
@@ -289,6 +291,10 @@ func makeUnreleasedUpgradeHandler(app *GaiaApp, targetUpgrade string) upgradetyp
 			return mvm, err
 		}
 
+		if err := app.recordRemovedStores(ctx); err != nil {
+			return mvm, err
+		}
+
 		m := swingsetkeeper.NewMigrator(app.SwingSetKeeper)
 		err = m.MigrateParams(ctx)
 		if err != nil {
@@ -297,4 +303,31 @@ func makeUnreleasedUpgradeHandler(app *GaiaApp, targetUpgrade string) upgradetyp
 
 		return mvm, nil
 	}
+}
+
+// recordRemovedStores saves the final root hash of all stores that this version
+// no longer mounts. The last commit info is still the one that the previous
+// software wrote, so it has these stores. Its hash must be the app hash of the
+// last commit. The SDK takes the one in the header here from the multistore, not
+// from the block, but CometBFT does not run blocks on top of an app hash that
+// differs from what validators agreed on.
+func (app *GaiaApp) recordRemovedStores(ctx sdk.Context) error {
+	multistore, ok := app.CommitMultiStore().(interface {
+		GetCommitInfo(version int64) (*storetypes.CommitInfo, error)
+	})
+	if !ok {
+		return fmt.Errorf("multistore %T has no commit info", app.CommitMultiStore())
+	}
+	info, err := multistore.GetCommitInfo(ctx.BlockHeight() - 1)
+	if err != nil {
+		return err
+	}
+	if hash := info.Hash(); !bytes.Equal(hash, ctx.BlockHeader().AppHash) {
+		return fmt.Errorf("commit info has app hash %X, last commit has %X", hash, ctx.BlockHeader().AppHash)
+	}
+	removed, err := app.RemovedStoresKeeper.Record(ctx, info, func(name string) bool { return app.keys[name] != nil })
+	for _, s := range removed {
+		ctx.Logger().Info("store was removed", "name", s.Name, "height", s.Height, "hash", fmt.Sprintf("%X", s.Hash))
+	}
+	return err
 }
