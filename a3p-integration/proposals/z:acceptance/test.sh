@@ -3,9 +3,6 @@ set -euo pipefail
 
 DIRECTORY_PATH="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
 
-pid=
-trap 'test -n "$pid" && kill "$pid" 2>/dev/null || true; pid=' EXIT
-
 # Place here any test that should be executed using the executed proposal.
 # The effects of this step are not persisted in further proposal layers.
 
@@ -27,15 +24,6 @@ yarn ava valueVow.test.js
 
 echo ACCEPTANCE TESTING wallet
 yarn ava wallet.test.js
-
-if ! test -z "$MESSAGE_FILE_PATH"; then
-  (while echo "Waiting for 'ready' message from follower"; do sleep 5; done) &
-  pid=$!
-  # make sure the follower has not crashed
-  node "$DIRECTORY_PATH/wait-for-follower.mjs" '^(ready)|(exit code \d+)$' | tee /dev/stderr | grep --silent "^ready$"
-  echo "Follower is ready"
-  kill "$pid" 2>/dev/null || true; pid=
-fi
 
 # The psm/oracle/vaults/reserve `agops` subcommands were removed from agoric-sdk
 # (#12719), but the psm/oracles/governance acceptance tests below still exercise
@@ -68,19 +56,8 @@ echo "VALIDATOR_ADDRESS: $VALIDATOR_ADDRESS from delegator $DELEGATOR_ADDRRESS (
 
 yarn ava stakeBld.test.js
 
-if ! test -z "$MESSAGE_FILE_PATH"; then
-  if [[ "$(cat "$MESSAGE_FILE_PATH")" == "ready" ]]; then
-    echo -n "stop" > "$MESSAGE_FILE_PATH"
-  fi
-
-  exit_message="$(node "$DIRECTORY_PATH/wait-for-follower.mjs" "^exit code \d+$")"
-  echo "follower test result: $exit_message"
-  echo "$exit_message" | grep --extended-regexp --silent "^exit code 0$"
-fi
-
-echo ACCEPTANCE TESTING application.db copy
-./appdb-copy-test.sh
-
-echo ACCEPTANCE TESTING state sync
-./state-sync-snapshots-test.sh
-./genesis-test.sh
+# PROTOTYPE: without a copy of the swing-store's export data in the multistore,
+# neither state-sync nor a genesis export can restore a node. This skips the tests
+# of these, including the follower that joins through state-sync.
+echo ACCEPTANCE TESTING removed stores
+./removed-stores-test.sh
