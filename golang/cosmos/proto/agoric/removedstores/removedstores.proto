@@ -1,0 +1,22 @@
+syntax = "proto3";
+package agoric.removedstores;
+
+import "gogoproto/gogo.proto";
+
+option go_package = "github.com/Agoric/agoric-sdk/golang/cosmos/x/removedstores/types";
+
+// RemovedStore describes the final state of a store that a software upgrade
+// removed from the multistore.
+message RemovedStore {
+  option (gogoproto.equal) = true;
+
+  // The name that the store had in the multistore.
+  string name = 1;
+
+  // The last height that includes the store in its app hash.
+  int64 height = 2;
+
+  // The root hash of the store at that height. It only depends on the contents
+  // of the store, not on its name.
+  bytes hash = 3;
+}
