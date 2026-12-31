@@ -151,7 +151,8 @@ func checkNames(out io.Writer, ranges []keyRange, names []string) error {
 	return nil
 }
 
-// dropped returns which parts of a range to leave out.
+// dropped returns which parts of a range to leave out. The range can also be
+// only a part of a store.
 func (opts copyOptions) dropped(r keyRange) []util.Range {
 	switch {
 	case r.Store == "":
@@ -159,7 +160,16 @@ func (opts copyOptions) dropped(r keyRange) []util.Range {
 	case slices.Contains(opts.skip, r.Store):
 		return []util.Range{r.Range}
 	case opts.dropOrphans:
-		return []util.Range{orphanRange(r.Store)}
+		orphans := orphanRange(r.Store)
+		if bytes.Compare(orphans.Start, r.Start) < 0 {
+			orphans.Start = r.Start
+		}
+		if bytes.Compare(orphans.Limit, r.Limit) > 0 {
+			orphans.Limit = r.Limit
+		}
+		if bytes.Compare(orphans.Start, orphans.Limit) < 0 {
+			return []util.Range{orphans}
+		}
 	}
 	return nil
 }
