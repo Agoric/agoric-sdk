@@ -30,7 +30,7 @@ import { convertChainInfo } from '../src/utils/registry.js';
 // The chain-registry commit codegen reads from, pinned so codegen is
 // deterministic. `--refresh` rewrites this exact line, so keep the format
 // (`const CHAIN_REGISTRY_COMMIT = '<40 hex>';`) stable.
-const CHAIN_REGISTRY_COMMIT = '4f9299ef69855a858a6302a8ed2310de1ffd9547';
+const CHAIN_REGISTRY_COMMIT = 'dc97e7124de1f90f6fd98b4ee6cc6194245f5ef0';
 
 // XXX script assumes it's run from the package path
 // XXX .json would be more apt; UNTIL https://github.com/endojs/endo/issues/2110
