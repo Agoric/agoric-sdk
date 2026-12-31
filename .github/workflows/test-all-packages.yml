@@ -653,6 +653,7 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in inter-protocol/package.json
         engine: ['node-new', 'node-old']
