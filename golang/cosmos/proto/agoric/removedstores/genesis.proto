@@ -1,0 +1,12 @@
+syntax = "proto3";
+package agoric.removedstores;
+
+import "gogoproto/gogo.proto";
+import "agoric/removedstores/removedstores.proto";
+
+option go_package = "github.com/Agoric/agoric-sdk/golang/cosmos/x/removedstores/types";
+
+// The initial or exported state.
+message GenesisState {
+  repeated RemovedStore removed_stores = 1 [(gogoproto.nullable) = false];
+}

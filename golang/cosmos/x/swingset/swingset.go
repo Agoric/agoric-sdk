@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 
-	agoric "github.com/Agoric/agoric-sdk/golang/cosmos/types"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/vm"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
@@ -51,23 +49,9 @@ func (ph portHandler) Receive(cctx context.Context, str string) (string, error) 
 	}
 }
 
-func (ph portHandler) handleSwingStoreUpdateExportData(ctx sdk.Context, entries []json.RawMessage) (ret string, err error) {
-	store := ph.keeper.GetSwingStore(ctx)
-	exportDataReader := agoric.NewJsonRawMessageKVEntriesReader(entries)
-	defer exportDataReader.Close()
-	for {
-		entry, err := exportDataReader.Read()
-		if err == io.EOF {
-			return "true", nil
-		} else if err != nil {
-			return ret, err
-		}
-
-		key := []byte(entry.Key())
-		if !entry.HasValue() {
-			store.Delete(key)
-		} else {
-			store.Set(key, []byte(entry.StringValue()))
-		}
-	}
+// PROTOTYPE: this does not mirror the export data into the multistore anymore.
+// Without it, the app hash does not cover the swing-store, and neither state-sync
+// nor a genesis export can restore it.
+func (ph portHandler) handleSwingStoreUpdateExportData(_ sdk.Context, _ []json.RawMessage) (string, error) {
+	return "true", nil
 }

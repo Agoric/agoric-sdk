@@ -1,0 +1,24 @@
+syntax = "proto3";
+package agoric.removedstores;
+
+import "gogoproto/gogo.proto";
+import "google/api/annotations.proto";
+import "agoric/removedstores/removedstores.proto";
+
+option go_package = "github.com/Agoric/agoric-sdk/golang/cosmos/x/removedstores/types";
+
+// Query defines the gRPC querier service
+service Query {
+  // Return all stores that software upgrades have removed.
+  rpc RemovedStores(QueryRemovedStoresRequest) returns (QueryRemovedStoresResponse) {
+    option (google.api.http).get = "/agoric/removedstores/stores";
+  }
+}
+
+// QueryRemovedStoresRequest is the request type for the RemovedStores method.
+message QueryRemovedStoresRequest {}
+
+// QueryRemovedStoresResponse is the response type for the RemovedStores method.
+message QueryRemovedStoresResponse {
+  repeated RemovedStore removed_stores = 1 [(gogoproto.nullable) = false];
+}

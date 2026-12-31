@@ -119,6 +119,9 @@ import (
 
 	// conv "github.com/Agoric/agoric-sdk/golang/cosmos/types/conv"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/vm"
+	"github.com/Agoric/agoric-sdk/golang/cosmos/x/removedstores"
+	removedstoreskeeper "github.com/Agoric/agoric-sdk/golang/cosmos/x/removedstores/keeper"
+	removedstorestypes "github.com/Agoric/agoric-sdk/golang/cosmos/x/removedstores/types"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/x/swingset"
 	swingsetclient "github.com/Agoric/agoric-sdk/golang/cosmos/x/swingset/client"
 	swingsetkeeper "github.com/Agoric/agoric-sdk/golang/cosmos/x/swingset/keeper"
@@ -244,6 +247,7 @@ type GaiaApp struct { // nolint: golint
 	SwingStoreExportsHandler swingset.SwingStoreExportsHandler
 	SwingSetSnapshotter      swingset.ExtensionSnapshotter
 	SwingSetKeeper           swingset.Keeper
+	RemovedStoresKeeper      removedstoreskeeper.Keeper
 	VstorageKeeper           vstorage.Keeper
 	VibcKeeper               vibc.Keeper
 	VbankKeeper              vbank.Keeper
@@ -353,6 +357,7 @@ func NewAgoricApp(
 		feegrant.StoreKey, authzkeeper.StoreKey, icahosttypes.StoreKey,
 		swingset.StoreKey, vstorage.StoreKey, vibc.StoreKey,
 		vlocalchain.StoreKey, vtransfer.StoreKey, vbank.StoreKey, consensusparamstypes.StoreKey,
+		removedstorestypes.StoreKey,
 	)
 	tkeys := storetypes.NewTransientStoreKeys(paramstypes.TStoreKey, vbanktypes.TStoreKey)
 
@@ -502,6 +507,10 @@ func NewAgoricApp(
 		runtime.NewKVStoreService(keys[vstorage.StoreKey]),
 	)
 	app.vstoragePort = app.AgdServer.MustRegisterPortHandler("vstorage", vstorage.NewStorageHandler(app.VstorageKeeper))
+
+	app.RemovedStoresKeeper = removedstoreskeeper.NewKeeper(
+		appCodec, runtime.NewKVStoreService(keys[removedstorestypes.StoreKey]),
+	)
 
 	// The SwingSetKeeper is the Keeper from the SwingSet module
 	app.SwingSetKeeper = swingset.NewKeeper(
@@ -766,6 +775,7 @@ func NewAgoricApp(
 		vibcModule,
 		vbankModule,
 		vtransferModule,
+		removedstores.NewAppModule(app.RemovedStoresKeeper),
 	)
 
 	// BasicModuleManager defines the module BasicManager is in charge of setting up basic,
@@ -894,6 +904,7 @@ func NewAgoricApp(
 		vibc.ModuleName,
 		vtransfer.ModuleName,
 		swingset.ModuleName,
+		removedstorestypes.ModuleName,
 	}
 
 	app.ModuleManager.SetOrderInitGenesis(moduleOrderForGenesisAndUpgrade...)
@@ -962,7 +973,14 @@ func NewAgoricApp(
 	// another, which shouldn't re-run store upgrades.
 	if isPrimaryUpgradeName(upgradeInfo.Name) && !app.UpgradeKeeper.IsSkipHeight(upgradeInfo.Height) {
 		storeUpgrades := storetypes.StoreUpgrades{
-			Added:   []string{},
+			Added: []string{
+				removedstorestypes.StoreKey,
+				swingset.StoreKey, // see its definition
+			},
+			// The "swingset" store is not listed here even though it is no
+			// longer mounted. Doing so would delete its entries one by one, on
+			// every node at the same time. The app hash only covers mounted
+			// stores, so nodes can remove its data whenever they like.
 			Deleted: []string{},
 		}
 
@@ -1198,6 +1216,9 @@ func (app *GaiaApp) Commit() (*abci.ResponseCommit, error) {
 	}
 
 	if snapshotHeight > 0 {
+		// PROTOTYPE: without the export data in the multistore, there is nothing
+		// to verify the swing-store against, so restoring this would fail.
+		app.Logger().Error("state-sync snapshot cannot be restored", "height", snapshotHeight)
 		err = app.SwingSetSnapshotter.InitiateSnapshot(snapshotHeight)
 
 		if err != nil {
