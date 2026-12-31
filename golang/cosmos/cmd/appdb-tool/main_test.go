@@ -615,3 +615,19 @@ func contents(store storetypes.KVStore) map[string]string {
 func appendBytes(b, x []byte) []byte {
 	return append(binary.AppendUvarint(b, uint64(len(x))), x...)
 }
+
+func TestRoots(t *testing.T) {
+	dir, _ := makeNode(t, pruningtypes.NewPruningOptions(pruningtypes.PruningNothing))
+	path := filepath.Join(dir, "application.db")
+	db, err := openReadOnly(path)
+	require.NoError(t, err)
+	info, err := getCommitInfo(db, heights)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	var out bytes.Buffer
+	require.NoError(t, run(&out, []string{"roots", fmt.Sprint(heights), path}))
+	for _, s := range info.StoreInfos {
+		require.Regexp(t, fmt.Sprintf(`(?m)^%s +%x$`, s.Name, s.CommitId.Hash), out.String())
+	}
+	require.ErrorContains(t, run(&out, []string{"roots", fmt.Sprint(heights + 1), path}), "commit info")
+}

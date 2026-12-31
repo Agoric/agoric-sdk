@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/syndtr/goleveldb/leveldb/util"
@@ -39,6 +40,8 @@ const usage = `Usage:
       of DB, and tells how to check the rest while a node is already running.
       The original is kept as DB.original. Only deleting it frees its space. It
       is not a backup, since damage to a shared file affects both.
+  appdb-tool roots HEIGHT DB
+      Show the root hash of each store that the commit info of HEIGHT lists.
   appdb-tool check [-skip STORE,...] [-blockstore DB]
                    [-source DB [-drop-orphans]] DB
       Check root hashes against the commit info of each height, and commit
@@ -87,6 +90,8 @@ func run(out io.Writer, args []string) error {
 	switch {
 	case args[0] == "list" && flags.NArg() == 1 && flags.NFlag() == 0:
 		return list(out, flags.Arg(0))
+	case args[0] == "roots" && flags.NArg() == 2 && flags.NFlag() == 0:
+		return roots(out, flags.Arg(0), flags.Arg(1))
 	case args[0] == "copy" && flags.NArg() == 2:
 		return copyDB(out, flags.Arg(0), flags.Arg(1), copyOptions{skip: skip, latest: latest, dropOrphans: *dropOrphans, blockstore: *blockstore})
 	case args[0] == "drop" && flags.NArg() == 1:
@@ -151,6 +156,26 @@ func list(out io.Writer, path string) error {
 			}
 			fmt.Fprintln(out)
 		}
+	}
+	return nil
+}
+
+func roots(out io.Writer, heightArg, path string) error {
+	height, err := strconv.ParseInt(heightArg, 10, 64)
+	if err != nil {
+		return err
+	}
+	db, err := openReadOnly(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	info, err := getCommitInfo(db, height)
+	if err != nil {
+		return fmt.Errorf("commit info %d: %s", height, err)
+	}
+	for _, s := range info.StoreInfos {
+		fmt.Fprintf(out, "%-24s %x\n", s.Name, s.CommitId.Hash)
 	}
 	return nil
 }
