@@ -88,6 +88,10 @@ func (s heightSet) has(height int64) bool {
 func checkDB(out io.Writer, db *leveldb.DB, ranges []keyRange, copied []copiedRange, skip []string, blockstore string) error {
 	errs := make([]error, len(ranges))
 	stats := make([]rootStats, len(ranges))
+	progress, err := startMeter(out, db, "checked", ranges, func(r keyRange) []util.Range { return []util.Range{r.Range} })
+	if err != nil {
+		return err
+	}
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, max(2, runtime.GOMAXPROCS(0)/2))
 	for i, r := range ranges {
@@ -96,7 +100,7 @@ func checkDB(out io.Writer, db *leveldb.DB, ranges []keyRange, copied []copiedRa
 			defer wg.Done()
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			d, s, err := checkRange(db, r)
+			d, s, err := checkRange(db, r, progress.tasks[i])
 			stats[i] = s
 			switch {
 			case err != nil:
@@ -123,6 +127,7 @@ func checkDB(out io.Writer, db *leveldb.DB, ranges []keyRange, copied []copiedRa
 		}()
 	}
 	wg.Wait()
+	progress.finish()
 
 	roots := map[string]heightSet{}
 	for i, r := range ranges {
@@ -154,6 +159,10 @@ func checkSource(out io.Writer, source, db *leveldb.DB, opts copyOptions) error 
 	}
 	expected := make([]copiedRange, len(ranges))
 	errs := make([]error, len(ranges))
+	progress, err := startMeter(out, source, "read from the source", ranges, opts.kept)
+	if err != nil {
+		return err
+	}
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, max(2, runtime.GOMAXPROCS(0)/2))
 	for i, r := range ranges {
@@ -163,10 +172,13 @@ func checkSource(out io.Writer, source, db *leveldb.DB, opts copyOptions) error 
 			defer wg.Done()
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			for _, part := range opts.kept(r) {
+			task := progress.tasks[i]
+			defer task.done.Store(true)
+			for _, part := range task.parts {
 				it := source.NewIterator(&part, &opt.ReadOptions{DontFillCache: true})
 				for it.Next() {
 					expected[i].add(it.Key(), it.Value())
+					task.at(it.Key())
 				}
 				it.Release()
 				if err := it.Error(); err != nil {
@@ -177,6 +189,7 @@ func checkSource(out io.Writer, source, db *leveldb.DB, opts copyOptions) error 
 		}()
 	}
 	wg.Wait()
+	progress.finish()
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
@@ -228,7 +241,8 @@ func checkLatest(out io.Writer, db *leveldb.DB, skip []string) error {
 	return nil
 }
 
-func checkRange(db *leveldb.DB, r keyRange) (*digest, rootStats, error) {
+func checkRange(db *leveldb.DB, r keyRange, task *meterTask) (*digest, rootStats, error) {
+	defer task.done.Store(true)
 	d := newDigest()
 	var s rootStats
 	roots := rootResolver{db: db, prefix: r.Start}
@@ -237,6 +251,7 @@ func checkRange(db *leveldb.DB, r keyRange) (*digest, rootStats, error) {
 	for it.Next() {
 		k, v := it.Key(), it.Value()
 		d.add(k, v)
+		task.at(k)
 		if r.Store == "" {
 			continue
 		}
