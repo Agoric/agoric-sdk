@@ -29,8 +29,9 @@ defaults:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         node-version: ['node-new', 'node-old']
     steps:
@@ -41,7 +42,7 @@ jobs:
 
   dependency-graph:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Install graphviz
@@ -88,7 +89,7 @@ jobs:
   lint-primary:
     timeout-minutes: 45 # Since Node 22, it's sometimes longer than 20min
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/restore-node
@@ -109,7 +110,7 @@ jobs:
 
   # A second job for what's not covered in primary
   lint-rest:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: build
     steps:
       - uses: actions/checkout@v4
@@ -152,7 +153,7 @@ jobs:
 
   # Build the package lockfiles, and check that they are clean.
   check-lockfiles:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: build
     steps:
       - uses: actions/checkout@v4
@@ -179,8 +180,9 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest-16core # avoid exit 129
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
     steps:
@@ -194,6 +196,14 @@ jobs:
         with:
           node-version: ${{ matrix.engine }}
       # END-TEST-BOILERPLATE
+
+      # portfolio-deploy tests build agd on demand. Pin the Go version
+      # restore-golang uses, as agd's dependencies don't build with Go 1.26,
+      # the runner images' default since 2026-11-18.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.24'
+          cache-dependency-path: golang/cosmos/go.sum
 
       # We run separate steps for each package, to make it easier to drill down
       # into errors. If we wanted to just run everything, run 'yarn test' from
@@ -281,7 +291,7 @@ jobs:
   test-codegen:
     if: github.event_name == 'pull_request'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -302,8 +312,9 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
     steps:
@@ -436,8 +447,9 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in governance/package.json
         engine: ['node-new', 'node-old']
@@ -474,8 +486,9 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in governance/package.json
         engine: ['node-new', 'node-old']
@@ -512,8 +525,9 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 40
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in portfolio-contract/package.json
         engine: ['node-new', 'node-old']
@@ -550,8 +564,9 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in solo/package.json
         engine: ['node-new', 'node-old']
@@ -565,6 +580,11 @@ jobs:
         with:
           node-version: ${{ matrix.engine }}
       # END-TEST-BOILERPLATE
+      # solo tests build agd on demand; see test-quick.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.24'
+          cache-dependency-path: golang/cosmos/go.sum
       - name: yarn test (solo)
         if: (success() || failure())
         run: cd packages/solo && yarn ${{ steps.vars.outputs.test }} | $TEST_COLLECT
@@ -588,8 +608,9 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest-16core # avoid exit 129
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in cosmic-swingset/package.json
         engine: ['node-new', 'node-old', 'xs']
@@ -630,8 +651,9 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         # test:xs is noop in inter-protocol/package.json
         engine: ['node-new', 'node-old']
@@ -668,8 +690,9 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 40
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
         # Run parallel testing jobs, each executing a subset.
@@ -711,8 +734,9 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
         # Run parallel testing jobs, each executing a subset.
@@ -760,8 +784,9 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
     steps:
@@ -801,8 +826,9 @@ jobs:
     # BEGIN-TEST-BOILERPLATE
     timeout-minutes: 30
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         engine: ['node-new', 'node-old', 'xs']
     steps:
