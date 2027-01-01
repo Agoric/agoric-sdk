@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	stdlog "log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"time"
 
 	autocliv1 "cosmossdk.io/api/cosmos/autocli/v1"
@@ -114,6 +116,7 @@ import (
 	"github.com/spf13/cast"
 
 	appante "github.com/Agoric/agoric-sdk/golang/cosmos/ante"
+	"github.com/Agoric/agoric-sdk/golang/cosmos/app/recoverylock"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/app/txconfig"
 	agorictypes "github.com/Agoric/agoric-sdk/golang/cosmos/types"
 
@@ -249,6 +252,7 @@ type GaiaApp struct { // nolint: golint
 	VbankKeeper              vbank.Keeper
 	VlocalchainKeeper        vlocalchain.Keeper
 	VtransferKeeper          vtransferkeeper.Keeper
+	recoveryLock             *recoverylock.Lock
 
 	// the module managers
 	ModuleManager      *module.Manager
@@ -407,10 +411,19 @@ func NewAgoricApp(
 		bApp.Logger(),
 	)
 
+	moduleAddresses := make(map[string]bool, len(maccPerms))
+	for _, name := range slices.Sorted(maps.Keys(maccPerms)) {
+		moduleAddresses[string(authtypes.NewModuleAddress(name))] = true
+	}
+	app.recoveryLock = recoverylock.New(bApp.ChainID(), moduleAddresses, bApp.Logger(), appCodec,
+		app.AccountKeeper.AddressCodec(), &app.DistrKeeper, &app.SwingSetKeeper, bApp.LastBlockHeight)
+	app.BankKeeper.AppendSendRestriction(app.recoveryLock.SendRestriction)
+	lockRouter := recoverylock.Router{Inner: app.MsgServiceRouter(), L: app.recoveryLock}
+
 	app.AuthzKeeper = authzkeeper.NewKeeper(
 		runtime.NewKVStoreService(keys[authzkeeper.StoreKey]),
 		appCodec,
-		app.BaseApp.MsgServiceRouter(),
+		lockRouter,
 		app.AccountKeeper,
 	)
 
@@ -423,7 +436,7 @@ func NewAgoricApp(
 		appCodec,
 		runtime.NewKVStoreService(keys[stakingtypes.StoreKey]),
 		app.AccountKeeper,
-		app.BankKeeper,
+		recoverylock.StakingBank{BankKeeper: app.BankKeeper, L: app.recoveryLock},
 		authtypes.NewModuleAddress(govtypes.ModuleName).String(),
 		address.NewBech32Codec(sdk.GetConfig().GetBech32ValidatorAddrPrefix()),
 		address.NewBech32Codec(sdk.GetConfig().GetBech32ConsensusAddrPrefix()),
@@ -461,7 +474,11 @@ func NewAgoricApp(
 	// register the staking hooks
 	// NOTE: stakingKeeper above is passed by reference, so that it will contain these hooks
 	app.StakingKeeper.SetHooks(
-		stakingtypes.NewMultiStakingHooks(distrKeeper.Hooks(), app.SlashingKeeper.Hooks()),
+		stakingtypes.NewMultiStakingHooks(
+			recoverylock.StakingHooks{L: app.recoveryLock, D: distrKeeper},
+			distrKeeper.Hooks(),
+			app.SlashingKeeper.Hooks(),
+		),
 	)
 
 	app.UpgradeKeeper = upgradekeeper.NewKeeper(
@@ -473,8 +490,9 @@ func NewAgoricApp(
 		authtypes.NewModuleAddress(govtypes.ModuleName).String(),
 	)
 
+	vestingStaking := recoverylock.VestingStaking{StakingKeeper: app.StakingKeeper, L: app.recoveryLock}
 	app.DistrKeeper = *distrKeeper.AddHooks(
-		vestingtypes.NewDistributionHooks(app.AccountKeeper, app.BankKeeper, app.StakingKeeper),
+		vestingtypes.NewDistributionHooks(app.AccountKeeper, app.BankKeeper, vestingStaking),
 	)
 
 	app.IBCKeeper = ibckeeper.NewKeeper(
@@ -619,7 +637,7 @@ func NewAgoricApp(
 		app.BankKeeper,
 		app.StakingKeeper,
 		app.DistrKeeper,
-		app.MsgServiceRouter(),
+		lockRouter,
 		govConfig,
 		authtypes.NewModuleAddress(govtypes.ModuleName).String(),
 	)
@@ -650,7 +668,7 @@ func NewAgoricApp(
 		app.GetSubspace(ibctransfertypes.ModuleName),
 		app.PacketForwardKeeper, // Wire in the middleware ICS4Wrapper.
 		app.IBCKeeper.ChannelKeeper,
-		app.MsgServiceRouter(),
+		lockRouter,
 		app.AccountKeeper,
 		app.BankKeeper,
 		authtypes.NewModuleAddress(govtypes.ModuleName).String(),
@@ -668,7 +686,7 @@ func NewAgoricApp(
 		app.IBCKeeper.ChannelKeeper, // This is where middleware binding would happen.
 		app.IBCKeeper.ChannelKeeper,
 		app.AccountKeeper,
-		app.MsgServiceRouter(),
+		lockRouter,
 		app.GRPCQueryRouter(),
 		authtypes.NewModuleAddress(govtypes.ModuleName).String(),
 	)
@@ -702,7 +720,7 @@ func NewAgoricApp(
 	app.VlocalchainKeeper = vlocalchain.NewKeeper(
 		appCodec,
 		keys[vlocalchain.StoreKey],
-		app.BaseApp.MsgServiceRouter(),
+		lockRouter,
 		app.BaseApp.GRPCQueryRouter(),
 		app.AccountKeeper,
 	)
@@ -736,7 +754,7 @@ func NewAgoricApp(
 			app.txConfig,
 		),
 		auth.NewAppModule(appCodec, app.AccountKeeper, authsims.RandomGenesisAccounts, app.GetSubspace(authtypes.ModuleName)),
-		vesting.NewAppModule(app.AccountKeeper, app.BankKeeper, app.StakingKeeper),
+		vesting.NewAppModule(app.AccountKeeper, app.BankKeeper, vestingStaking),
 		bank.NewAppModule(appCodec, app.BankKeeper, app.AccountKeeper, app.GetSubspace(banktypes.ModuleName)),
 		gov.NewAppModule(appCodec, app.GovKeeper, app.AccountKeeper, app.BankKeeper, app.GetSubspace(govtypes.ModuleName)),
 		mint.NewAppModule(appCodec, app.MintKeeper, app.AccountKeeper, nil, app.GetSubspace(minttypes.ModuleName)),
@@ -899,7 +917,8 @@ func NewAgoricApp(
 	app.ModuleManager.SetOrderInitGenesis(moduleOrderForGenesisAndUpgrade...)
 	app.ModuleManager.SetOrderMigrations(moduleOrderForGenesisAndUpgrade...)
 
-	app.configurator = module.NewConfigurator(app.appCodec, app.MsgServiceRouter(), app.GRPCQueryRouter())
+	app.configurator = module.NewConfigurator(app.appCodec,
+		recoverylock.MsgServices{Inner: app.MsgServiceRouter(), L: app.recoveryLock}, app.GRPCQueryRouter())
 	app.ModuleManager.RegisterServices(app.configurator)
 
 	autocliv1.RegisterQueryServer(app.GRPCQueryRouter(), runtimeservices.NewAutoCLIQueryService(app.ModuleManager.Modules))
@@ -930,7 +949,7 @@ func NewAgoricApp(
 			HandlerOptions: ante.HandlerOptions{
 				AccountKeeper:   app.AccountKeeper,
 				BankKeeper:      app.BankKeeper,
-				FeegrantKeeper:  app.FeeGrantKeeper,
+				FeegrantKeeper:  recoverylock.FeeGrants{FeegrantKeeper: app.FeeGrantKeeper, L: app.recoveryLock},
 				SignModeHandler: app.txConfig.SignModeHandler(),
 				SigGasConsumer:  ante.DefaultSigVerificationGasConsumer,
 			},
@@ -938,6 +957,7 @@ func NewAgoricApp(
 			AdmissionData:    app.SwingSetKeeper,
 			FeeCollectorName: vbanktypes.ReservePoolName,
 			SwingsetKeeper:   app.SwingSetKeeper,
+			RecoveryLock:     app.recoveryLock,
 		},
 	)
 	if err != nil {
@@ -1054,7 +1074,15 @@ func (app *GaiaApp) PreBlocker(ctx sdk.Context, _ *abci.RequestFinalizeBlock) (*
 	// Note that we don't need to reset the gas meter after the pre-blocker
 	// because Go is pass by value.
 	ctx = ctx.WithGasMeter(storetypes.NewInfiniteGasMeter())
-	return app.ModuleManager.PreBlock(ctx)
+	response, err := app.ModuleManager.PreBlock(ctx)
+	if err != nil {
+		return response, err
+	}
+	if err := app.recoveryLock.PruneInboundQueue(ctx, app.VstorageKeeper,
+		swingsetkeeper.StoragePathHighPriorityQueue, swingsetkeeper.StoragePathActionQueue); err != nil {
+		return nil, err
+	}
+	return response, nil
 }
 
 // CheckControllerInited exits if the controller initialization state does not match `expected`.
