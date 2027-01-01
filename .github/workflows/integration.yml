@@ -511,3 +511,36 @@ jobs:
             if (conclusion === 'failure') {
               core.setFailed('Integration tests failed')
             }
+
+  # Branch protection requires "merge-strategy (chosen)". The matrix suffix is
+  # only present when the job runs, so the requirement stays pending while this
+  # job is skipped, which holds auto-merge until the integration tests succeed.
+  # The bypass labels are handled by the job of the same name in pre-merge.yml:
+  # satisfying them here would make this run successful without having tested
+  # anything, and pre_check would then skip the tests for the same content.
+  merge-strategy:
+    needs:
+      - pre_check
+      - test-multichain-e2e
+      - test-ymax-planner-build
+      - finalize-integration-result
+    if: >-
+      always() && (
+        github.event_name == 'merge_group' || (
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.draft == false &&
+          github.event.pull_request.auto_merge != null
+        )
+      ) &&
+      needs.finalize-integration-result.result == 'success' && (
+        needs.pre_check.outputs.previous_success == 'true' || (
+          needs.test-multichain-e2e.result == 'success' &&
+          needs.test-ymax-planner-build.result == 'success'
+        )
+      )
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        merge: [chosen]
+    steps:
+      - run: echo "Merge strategy chosen and integration tests passed"

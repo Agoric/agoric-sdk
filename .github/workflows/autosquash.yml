@@ -2,7 +2,15 @@ name: Autosquash
 
 on:
   pull_request_target:
-    types: [labeled, ready_for_review, reopened, synchronize]
+    types:
+      [
+        auto_merge_enabled,
+        labeled,
+        ready_for_review,
+        reopened,
+        synchronize,
+        unlabeled,
+      ]
   pull_request_review:
     types: [submitted]
 
@@ -21,11 +29,10 @@ jobs:
       github.event.pull_request.base.ref == 'master' &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      contains(github.event.pull_request.labels.*.name, 'automerge:rebase') &&
       !contains(github.event.pull_request.labels.*.name, 'bypass:linear-history')
     steps:
       # Decide from the API so most runs skip cloning the repo.
-      - name: Check for fixup commits and approval
+      - name: Check for auto-merge, fixup commits and approval
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -33,11 +40,14 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          pr=$(gh pr view "$PR_NUMBER" --json commits,reviewDecision)
+          pr=$(gh pr view "$PR_NUMBER" --json autoMergeRequest,commits,reviewDecision)
           fixups=$(jq '[.commits[].messageHeadline | select(test("^(fixup|squash|amend)! "))] | length' <<<"$pr")
+          method=$(jq -r '.autoMergeRequest.mergeMethod // ""' <<<"$pr")
           decision=$(jq -r '.reviewDecision // ""' <<<"$pr")
 
-          if [ "$fixups" -eq 0 ]; then
+          if [ "$method" != "MERGE" ]; then
+            echo "Auto-merge with a merge commit is not enabled."
+          elif [ "$fixups" -eq 0 ]; then
             echo "No fixup commits."
           elif [ "$decision" != "APPROVED" ]; then
             echo "Fixup commits will be folded once the PR is approved (review decision: ${decision:-none})."

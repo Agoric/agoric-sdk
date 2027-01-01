@@ -118,16 +118,23 @@ For details on authoring, merging, and reviewing PRs, see [Pull Requests Guideli
 ### Integration tests
 
 Some tests take time to complete and will not run by default on every PR push.
-However once a PR is ready for review and flagged for merging through one of
-the `automerge` labels, these integrations tests will run and be required
-before the PR can land.
+However once a PR is ready for review and GitHub auto-merge is enabled on it,
+these integration tests will run and be required before the PR can land.
+
+Auto-merge with "Squash and merge" does not require a linear history: the PR
+branch may contain merge and fixup commits. Auto-merge with "Create a merge
+commit" does, and rejects them unless the PR has the `bypass:linear-history`
+label. Fixup commits are folded automatically once the PR is approved.
+
+Auto-merge does not update the PR branch. If `master` moves first, update the
+branch yourself. Use the rebase option if a linear history is required.
 
 If you believe your PR may impact the result of the integration tests, you can
 force them to run unconditionally by using the label `force:integration`. If
 you know your PR has no impact on integration tests, you can use the label
 `bypass:integration` to prevent them from running at all.
 
-If a commit was merged without going through the merge queue (`automerge`
-label), or if the integration tests were bypassed in the PR, the tests will
-run on the merge commit instead. While the PR has landed at that point, it is
-still the responsibility of the PR author to fix any breakage.
+If a commit was merged without using auto-merge (`bypass:automerge` label), or
+if the integration tests were bypassed in the PR, the tests will run on the
+merge commit instead. While the PR has landed at that point, it is still the
+responsibility of the PR author to fix any breakage.

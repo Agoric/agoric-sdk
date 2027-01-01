@@ -116,7 +116,7 @@ For each set of changes to include after the base branch point:
   - In both cases:
     - [ ] Apply the `force:integration` GitHub label to the PR.
     - [ ] Merge the PR using the GitHub UI, using the "merge" strategy once all tests have passed.
-      - Use of auto-merge or the merge queue is not currently supported for a "dev release" branch.
+      - Use of auto-merge is not currently supported for a "dev release" branch.
         - Integration tests are required on a "dev release" branch, and are triggered by adding the `force:integration` GitHub label to the PR.
       - If the PR branch is no longer up to date with the "dev release" branch, do not use GitHub UI to update the branch. Instead rebase it locally with the `--rebase-merges` option (or re-apply the authored `rebase-todo`), and force push.
       - The "squash" merge strategy is acceptable if the PR is straight pick of a single commit / squashed `master` PR, and no extra commits were required.
@@ -290,7 +290,7 @@ to pass and for reviewer approval.
 
   **DO NOT REBASE OR SQUASH OR YOU WILL LOSE REFERENCES TO YOUR TAGS.**
 
-  You may use the GitHub "Merge" button directly instead of automerge.
+  You may use the GitHub "Merge" button directly instead of auto-merge.
 
 - [ ] **DO NOT** change your local git environment to the base branch - keep
   it on the release branch for the following steps.
