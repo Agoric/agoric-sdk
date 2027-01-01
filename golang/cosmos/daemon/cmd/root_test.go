@@ -39,6 +39,7 @@ func TestCLIFlags(t *testing.T) {
 	// handling should not be added in the Agoric app (most likely in root.go)
 	expectedFlagNames := map[string]interface{}{
 		"abci":                  "",
+		"abci-client-type":      "",
 		"address":               "",
 		"app-db-backend":        "",
 		"cpu-profile":           "",

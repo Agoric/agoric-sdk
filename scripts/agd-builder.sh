@@ -141,30 +141,34 @@ $do_not_build || (
     $do_not_build
   } || (
     # Run this build in another subshell in case we had to modify the path.
-    case $(go version 2> /dev/null) in
-      "go version go$GOLANG_VERSION "* | "go version go$GOLANG_VERSION."*) ;;
-      *)
-        # Auto-download the Golang version we need, if allowed.
-        $SKIP_DOWNLOAD || {
-          export HOME=${DAEMON_HOME-$HOME}
-          mkdir -p "$HOME/bin"
-
-          # shellcheck disable=SC2030
-          PATH="$HOME/.gvm/go/bin:$HOME/bin:$PATH"
-          test -x "$HOME/bin/gvm" || {
-            curl -L "$GVM_URL" > "$HOME/bin/gvm"
-            chmod +x "$HOME/bin/gvm"
-          }
-          gvm "$GOLANG_VERSION" -s
-        }
-        ;;
-    esac
-    # Ensure minimum patch versions of Go environment
     cd "$GOLANG_DIR"
-    goversion=$(go version 2> /dev/null || fatal 'command failed: go version')
-    goregexp='go version go([0-9]+)(.([0-9]+)(.([0-9]+))?)?( |$)'
-    [[ "$goversion" =~ $goregexp ]] || fatal "illegible Go version '$goversion'"
-    golang_version_check "${BASH_REMATCH[1]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[5]}" "$goversion"
+    export GOTOOLCHAIN=local
+    check_go_version() {
+      local goversion goregexp
+      goversion=$(go version) || return 1
+      goregexp='^go version go([0-9]+)\.([0-9]+)(\.([0-9]+))?( |$)'
+      if [[ ! "$goversion" =~ $goregexp ]]; then
+        echo "illegible Go version '$goversion'" >&2
+        return 1
+      fi
+      golang_version_check "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]:-0}" "$goversion"
+    }
+
+    # Download the minimum Go version only when the installed version is too old
+    # or missing and downloads are allowed.
+    if ! $SKIP_DOWNLOAD && ! check_go_version 2>/dev/null; then
+      export HOME=${DAEMON_HOME-$HOME}
+      mkdir -p "$HOME/bin"
+
+      # shellcheck disable=SC2030
+      PATH="$HOME/.gvm/go/bin:$HOME/bin:$PATH"
+      test -x "$HOME/bin/gvm" || {
+        curl -L "$GVM_URL" > "$HOME/bin/gvm"
+        chmod +x "$HOME/bin/gvm"
+      }
+      gvm "$GOLANG_VERSION" -s
+    fi
+    check_go_version
     make compile-go
   )
 

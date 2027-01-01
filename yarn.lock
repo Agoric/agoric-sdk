@@ -577,8 +577,8 @@ __metadata:
   resolution: "@agoric/cosmos@workspace:golang/cosmos"
   dependencies:
     bindings: "npm:^1.2.1"
-    napi-thread-safe-callback: "npm:0.0.6"
-    node-addon-api: "npm:^1.7.1"
+    napi-thread-safe-callback: "npm:^0.0.6"
+    node-addon-api: "npm:^8.9.2"
     node-gyp: "npm:^10.2.0"
   languageName: unknown
   linkType: soft
@@ -14565,7 +14565,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"napi-thread-safe-callback@npm:0.0.6":
+"napi-thread-safe-callback@npm:^0.0.6":
   version: 0.0.6
   resolution: "napi-thread-safe-callback@npm:0.0.6"
   dependencies:
@@ -14637,21 +14637,21 @@ __metadata:
   languageName: node
   linkType: hard
 
-"node-addon-api@npm:^1.7.1":
-  version: 1.7.1
-  resolution: "node-addon-api@npm:1.7.1"
-  dependencies:
-    node-gyp: "npm:latest"
-  checksum: 10c0/aca716907146470c74371d695b8df83abdbfd0da0186877f5e8627b6a69abb60d008b23b091245f9005520b455224193b2251fc89a83745860e515e1a112e69b
-  languageName: node
-  linkType: hard
-
 "node-addon-api@npm:^5.0.0":
   version: 5.0.0
   resolution: "node-addon-api@npm:5.0.0"
   dependencies:
     node-gyp: "npm:latest"
   checksum: 10c0/d8e1e3aefd0b153273e44b38dc8ceebdd444211cf71f03e036b822e973a5c7ac784b8fb61748bbf3f4341fdff41654bf6f3f052e8f45939c153b47efd3970238
+  languageName: node
+  linkType: hard
+
+"node-addon-api@npm:^8.9.2":
+  version: 8.9.2
+  resolution: "node-addon-api@npm:8.9.2"
+  dependencies:
+    node-gyp: "npm:latest"
+  checksum: 10c0/5cf5231e0da22b22862e6b593982a0e390ca89d022a9ac666c83deceecf20378cb8afe47c456ac1a58a9f62ef60099c950aec05814a287fdfd751d9d154fb12d
   languageName: node
   linkType: hard
 

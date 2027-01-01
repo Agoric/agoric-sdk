@@ -3,6 +3,7 @@ package vstorage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -132,10 +133,10 @@ func doTestSet(t *testing.T, method string, expectNotify bool) {
 	keeper, handler, ctx := kit.keeper, kit.handler, kit.ctx
 
 	type testCase struct {
-		label        string
-		args         []interface{}
-		errContains  *string
-		skipReadBack map[int]bool
+		label         string
+		args          []interface{}
+		wantTypeError bool
+		skipReadBack  map[int]bool
 	}
 	cases := []testCase{
 		{label: "single value",
@@ -156,14 +157,14 @@ func doTestSet(t *testing.T, method string, expectNotify bool) {
 		{label: "non-string path",
 			// TODO: Fully validate input before making changes
 			// args:        []interface{}{[]string{"foo", "X"}, []interface{}{42, "new"}},
-			args:        []interface{}{[]interface{}{42, "new"}},
-			errContains: ptr("json"),
+			args:          []interface{}{[]interface{}{42, "new"}},
+			wantTypeError: true,
 		},
 		{label: "non-string value",
 			// TODO: Fully validate input before making changes
 			// args:        []interface{}{[]string{"foo", "X"}, []interface{}{"foo", true}},
-			args:        []interface{}{[]interface{}{"foo", true}},
-			errContains: ptr("value"),
+			args:          []interface{}{[]interface{}{"foo", true}},
+			wantTypeError: true,
 		},
 		{label: "self-overwrite",
 			args:         []interface{}{[]string{"final.final.corge", "grault"}, []string{"final.final.corge", "garply"}},
@@ -189,7 +190,7 @@ func doTestSet(t *testing.T, method string, expectNotify bool) {
 	for _, desc := range cases {
 		got, err := callReceive(handler, ctx, method, desc.args)
 
-		if desc.errContains == nil {
+		if !desc.wantTypeError {
 			if err != nil {
 				t.Errorf("%s %s: got unexpected error %v", method, desc.label, err)
 			} else if got != "true" {
@@ -219,10 +220,11 @@ func doTestSet(t *testing.T, method string, expectNotify bool) {
 					t.Errorf("%s %s read back %q: got %q; want %q", method, desc.label, path, gotBack, wantBack)
 				}
 			}
-		} else if err == nil {
-			t.Errorf("%s %s: got no error, want error %q", method, desc.label, *desc.errContains)
-		} else if !strings.Contains(err.Error(), *desc.errContains) {
-			t.Errorf("%s %s: got error %v, want error %q", method, desc.label, err, *desc.errContains)
+		} else {
+			var typeErr *json.UnmarshalTypeError
+			if !errors.As(err, &typeErr) || typeErr.Type != reflect.TypeFor[string]() {
+				t.Errorf("%s %s: got error %v, want a JSON type error decoding a string", method, desc.label, err)
+			}
 		}
 	}
 

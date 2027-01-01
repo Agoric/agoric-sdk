@@ -43,6 +43,19 @@ shared_ldflags += -w
 endif
 
 BUILD_FLAGS := -tags "$(build_tags)" -gcflags '$(gcflags)' -ldflags '$(ldflags)'
+
+ifeq ($(shell go env GOOS 2>/dev/null),darwin)
+shared_ldflags += -extldflags=-Wl,-install_name,@rpath/libagcosmosdaemon.so
+# Use the oldest macOS release supported by the Go toolchain unless overridden.
+# https://go.dev/wiki/MinimumRequirements#darwin
+MACOSX_DEPLOYMENT_TARGET ?= $(shell go env GOVERSION | awk -F. '{ print ($$2+0 >= 27 ? "13.0" : ($$2+0 >= 25 ? "12.0" : "11.0")) }')
+macos_min_flag = -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
+daemon_build_env = MACOSX_DEPLOYMENT_TARGET="$(MACOSX_DEPLOYMENT_TARGET)" \
+	CGO_CFLAGS="$(shell go env CGO_CFLAGS) $(macos_min_flag)" \
+	CGO_CXXFLAGS="$(shell go env CGO_CXXFLAGS) $(macos_min_flag)" \
+	CGO_LDFLAGS="$(shell go env CGO_LDFLAGS) $(macos_min_flag)"
+endif
+
 SHARED_BUILD_FLAGS := -tags "$(build_tags)" -gcflags '$(gcflags)' -ldflags '$(shared_ldflags)'
 
 all: compile-chain
@@ -51,7 +64,8 @@ compile-chain: compile-agd compile-daemon
 compile-go: compile-agd compile-libdaemon
 compile-node: node-compile-gyp
 
-compile-daemon: compile-libdaemon node-compile-gyp
+compile-daemon: compile-libdaemon
+	$(MAKE) node-compile-gyp
 
 # We need this so that node-gyp can be found.
 node-compile-gyp:
@@ -78,7 +92,7 @@ compile-gyp:
 	rm -f binding.gyp
 
 compile-libdaemon: go.sum
-	go build -v $(MOD_READONLY) $(SHARED_BUILD_FLAGS) -buildmode=c-shared \
+	$(daemon_build_env) go build -v $(MOD_READONLY) $(SHARED_BUILD_FLAGS) -buildmode=c-shared \
 		-o build/libagcosmosdaemon.so ./cmd/libdaemon/main.go
 
 go.sum: go.mod
@@ -113,7 +127,7 @@ proto-check-breaking:
 
 GOGO_PROTO_URL = file://$(shell go list -m -f '{{ .Dir }}' github.com/cosmos/gogoproto)
 # GOOGLE_API_URL = file://$(shell go list -m -f '{{ .Dir }}' github.com/googleapis/googleapis)/google/api
-IBC_PROTO_URL = file://$(shell go list -m -f '{{ .Dir }}' github.com/cosmos/ibc-go/v8)/proto/ibc/core
+IBC_PROTO_URL = file://$(shell go list -m -f '{{ .Dir }}' github.com/cosmos/ibc-go/v10)/proto/ibc/core
 COSMOS_PROTO_PROTO_URL = file://$(shell go list -m -f '{{ .Dir }}' github.com/cosmos/cosmos-proto)/proto/cosmos_proto
 COSMOS_SDK_PROTO_URL = file://$(shell go list -m -f '{{ .Dir }}' github.com/cosmos/cosmos-sdk)/proto/cosmos
 COSMOS_SDK_AMINO_URL = file://$(shell go list -m -f '{{ .Dir }}' github.com/cosmos/cosmos-sdk)/proto/amino

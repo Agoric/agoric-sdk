@@ -18,6 +18,7 @@ on:
     - cron: '47 5 * * *'
 
 env:
+  GOTOOLCHAIN: local
   AGORIC_AVA_USE_TAP: true
   NODE_V8_COVERAGE: coverage
   TEST_COLLECT: 'tee -a _testoutput.txt'
@@ -223,12 +224,11 @@ jobs:
           node-version: ${{ matrix.engine }}
       # END-TEST-BOILERPLATE
 
-      # portfolio-deploy tests build agd on demand. Pin the Go version
-      # restore-golang uses, as agd's dependencies don't build with Go 1.26,
-      # the runner images' default since 2026-11-18.
+      # portfolio-deploy tests build agd on demand. Use the same Go
+      # version requirement as the restore-golang steps.
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.24'
+          go-version: '>=1.25.0'
           cache-dependency-path: golang/cosmos/go.sum
 
       # We run separate steps for each package, to make it easier to drill down
@@ -324,7 +324,7 @@ jobs:
       # Some codegen (e.g., cosmic-proto) depends on Go toolchain
       - uses: ./.github/actions/restore-golang
         with:
-          go-version: '1.24'
+          go-version: '>=1.25.0'
 
       - name: Verify codegen idempotence
         shell: bash
@@ -632,7 +632,7 @@ jobs:
       # solo tests build agd on demand; see test-quick.
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.24'
+          go-version: '>=1.25.0'
           cache-dependency-path: golang/cosmos/go.sum
       - name: yarn test (solo)
         if: (success() || failure())
@@ -676,7 +676,7 @@ jobs:
       # END-TEST-BOILERPLATE
       - uses: ./.github/actions/restore-golang
         with:
-          go-version: '1.24'
+          go-version: '>=1.25.0'
       - name: yarn test (cosmic-swingset)
         if: (success() || failure())
         run: cd packages/cosmic-swingset && yarn ${{ steps.vars.outputs.test }} | $TEST_COLLECT
