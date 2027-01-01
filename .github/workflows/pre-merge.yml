@@ -21,34 +21,38 @@ jobs:
       - shell: bash
         run: echo "TODO remove this vestigial job"
 
+  # Satisfies the required "merge-strategy (chosen)" check for PRs that bypass
+  # integration tests or auto-merge. Otherwise integration.yml satisfies it once
+  # the tests pass. The matrix keeps the check pending while this is skipped.
   merge-strategy:
     runs-on: ubuntu-latest
     if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.draft == true ||
-      github.event.pull_request.base.ref != 'master' || (
-        contains(github.event.pull_request.labels.*.name, 'automerge:squash') ||
-        contains(github.event.pull_request.labels.*.name, 'automerge:no-update') ||
-        contains(github.event.pull_request.labels.*.name, 'automerge:rebase') ||
-        contains(github.event.pull_request.labels.*.name, 'bypass:automerge') ||
-        github.event.pull_request.auto_merge != null
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft == false && (
+        (
+          github.event.pull_request.auto_merge != null &&
+          contains(github.event.pull_request.labels.*.name, 'bypass:integration')
+        ) || (
+          github.event.pull_request.auto_merge == null &&
+          contains(github.event.pull_request.labels.*.name, 'bypass:automerge')
+        )
       )
     strategy:
-      # abuse the matrix feature to create a check which stays pending until
-      # a merge strategy is chosen
       matrix:
         merge: [chosen]
     steps:
       - shell: bash
         run: echo "Merge strategy chosen"
 
+  # Squash merges don't need a clean history, so this only applies to merge commits.
+  # autosquash.yml folds fixup commits once the PR is approved.
   linear-history:
     runs-on: ubuntu-latest
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.base.ref == 'master' && (
-        contains(github.event.pull_request.labels.*.name, 'automerge:no-update') ||
+        github.event.pull_request.auto_merge.merge_method == 'merge' ||
         contains(github.event.pull_request.labels.*.name, 'bypass:automerge')
       ) &&
       !contains(github.event.pull_request.labels.*.name, 'bypass:linear-history')
@@ -86,34 +90,5 @@ jobs:
           if [ -n "$fixup_commits" ]; then
             echo "Error: fixup/squash/amend commits found in $BASE_LABEL..$HEAD_LABEL"
             echo -e "$fixup_commits"
-            exit 1
-          fi
-
-  no-fixup-commits:
-    runs-on: ubuntu-latest
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.draft == false &&
-      github.event.pull_request.base.ref == 'master' && 
-      contains(github.event.pull_request.labels.*.name, 'automerge:rebase') &&
-      !contains(github.event.pull_request.labels.*.name, 'bypass:linear-history')
-
-    env:
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      # autosquash.yml folds these once the PR is approved
-      - name: Check for fixup commits
-        id: fixup-commits
-        run: |
-          if [[ $(git rev-list "$BASE_SHA".."$HEAD_SHA" --grep="^\(fixup\|amend\|squash\)! " | wc -l) -eq 0 ]]; then
-            echo "No fixup/amend/squash commits found in commit history"
-          else
-            echo "fixup/amend/squash commits found in commit history"
             exit 1
           fi

@@ -2,13 +2,13 @@
 v                               ✰  Thanks for creating a PR! ✰
 ☺ > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > > >  -->
 
-<!-- Integration testing generally doesn't run until a PR is labeled for merge, but can be opted into for every push by adding label 'force:integration', and can be customized to use non-default external targets by including lines here that **start** with leading-`#` directives:
+<!-- Integration testing generally doesn't run until auto-merge is enabled, but can be opted into for every push by adding label 'force:integration', and can be customized to use non-default external targets by including lines here that **start** with leading-`#` directives:
 * (https://github.com/Agoric/documentation) #documentation-branch: $BRANCH_NAME
 * (https://github.com/endojs/endo) #endo-branch: $BRANCH_NAME
 * (https://github.com/Agoric/dapp-offer-up) #getting-started-branch: $BRANCH_NAME
 * (https://github.com/Agoric/testnet-load-generator) #loadgen-branch: $BRANCH_NAME
 
-These directives should be removed before adding a merge label, so final integration tests run against default targets.
+These directives should be removed before enabling auto-merge, so final integration tests run against default targets.
 -->
 
 <!-- Most PRs should close a specific issue. All PRs should at least reference one or more issues. Edit and/or delete the following lines as appropriate (note: you don't need both `refs` and `closes` for the same one): -->
