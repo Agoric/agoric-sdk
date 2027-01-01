@@ -1,6 +1,6 @@
-# Fast USDC wind-down
+# Fast USDC and IST wind-down
 
-This fixture runs the production wind-down proposal. It closes the pool,
+This fixture submits both production evaluations in one BLD governance proposal. It closes the pool,
 sweeps returned advances into the pool, repays remaining principal from
 settlement, pays OpCo up to the cap, and redeems bank-held FastLP.
 
@@ -33,8 +33,7 @@ replaces that code. Production exposes no fixture borrowing operation.
 The [fixture builder](../../../packages/fast-usdc-deploy/test/a3p-fixture.build.js)
 derives funding coins and refund minimums from this file. It writes
 `seed-submission/eval-fast-usdc-seed-funding.json` and
-`submission/eval-fast-usdc-wind-down-refunds.json`. It embeds the same refund
-terms in the evaluation as decimal strings. The seed builder also copies the
+`seed-submission/eval-fast-usdc-seed-refunds.json`. It also writes decimal-string refund inputs for the production builder. The seed builder also copies the
 [completion node names](../../../packages/fast-usdc-deploy/test/a3p-completion-paths.js)
 and the [config marshaller](../../../packages/fast-usdc-deploy/src/utils/config-marshal.js)
 into `seed-submission/` for the harness scripts to import. For each holder, the minimum is
@@ -47,8 +46,11 @@ From the SDK root, build the contract, then build both fixture artifacts:
 ```sh
 yarn workspace @aglocal/fast-usdc-deploy build
 cd a3p-integration/proposals/h:fast-usdc-wind-up
-../../scripts/build-submission.sh ../../fast-usdc-deploy/test/a3p-fixture.build.js seed-submission --stage seed
-../../scripts/build-submission.sh ../../fast-usdc-deploy/test/a3p-fixture.build.js submission --stage wind-down
+../../scripts/build-submission.sh ../../fast-usdc-deploy/test/a3p-fixture.build.js seed-submission
+../../scripts/build-submission.sh ../../fast-usdc-deploy/src/fast-usdc-and-ist.build.js submission \
+  --refunds a3p-integration/proposals/h:fast-usdc-wind-up/seed-submission/eval-fast-usdc-seed-refund-input.json \
+  --dcf-address agoric1r0q3ltgz67ldu86l9c6hvmwq5qke3af5h489vm \
+  --proposal-file eval-ist-wind-down-proposal.json
 cd ../..
 yarn synthetic-chain test --start fast-usdc-wind-up -m fast-usdc-wind-up --exact
 ```
@@ -63,17 +65,12 @@ both against patterns after decoding their bigint amounts. It decodes the openin
 metrics with the same board context as the closing metrics so their ERTP
 brands can be compared.
 
-[test-wind-down.js](test-wind-down.js) reads that snapshot, checks the completion
-marker, and compares the closing balances with the opening balances. Both
+[test-wind-down.js](test-wind-down.js) reads that snapshot, waits for FastLP redemption, and compares the closing balances with the opening balances. Both
 scripts use the [shared balance reader](balances.js).
 The test checks each holder's minimum, full LP capital repayment, zero real
-shares and zero encumbrance. The [test manifest](../../../packages/fast-usdc-deploy/test/a3p-wind-down.core.js)
-adds storage authority to a wrapper around the production refund behavior. The wrapper
-publishes completion only after the refunds fulfill; its dependencies require
-settlement and all LP refunds to complete first. Script and permit generation
-happen in the builder; shell execution does not modify them. Settlement's seeded
-123 ubld remain unchanged. The proposal uses the predecessor's deployed
-localchain.
+shares and zero encumbrance. Settlement's seeded 123 ubld remain unchanged.
+
+The predecessor has seven PSMs. Fixture setup uses the installed [proposal 59 bootstrap](https://github.com/Agoric/agoric-3-proposals/tree/master/proposals/59%3Ausdc-psm) to add USDT when absent and swaps 10,000 micro-USDC into the Noble pool. [The IST test](test-ist.js) reconciles each opening reserve against its DCF bank credit and receipt, checks all eight mint limits and closing balances, then provisions the synthetic DCF wallet and checks its bank balances again.
 
 For production input generation, authority, accounting evidence and recovery,
 start at the [deployment README](../../../packages/fast-usdc-deploy/README.md).
