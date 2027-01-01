@@ -1,10 +1,17 @@
 package gaia
 
 import (
+	"os"
 	"testing"
 
+	"github.com/cosmos/cosmos-sdk/codec/address"
+
+	"github.com/Agoric/agoric-sdk/golang/cosmos/agoric"
+	"github.com/Agoric/agoric-sdk/golang/cosmos/app/recoverylock"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/vm"
+	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestBuildProposalSteps(t *testing.T) {
@@ -60,4 +67,22 @@ func TestBuildProposalSteps(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Run against the actual registry, including after init-release renames plans.
+func TestRecoveryLockPlanFiles(t *testing.T) {
+	productionPlan := os.Getenv("AGORIC_RECOVERY_PRODUCTION_PLAN")
+	if productionPlan == "" && isUpgradeNameOfThisVersion("UNRELEASED_main") {
+		productionPlan = "UNRELEASED_main"
+	}
+	config := sdk.NewConfig()
+	agoric.SetAgoricConfig(config)
+	accountHRP := config.GetBech32AccountAddrPrefix()
+	modules := recoveryLockModuleAddresses()
+	if productionPlan != "" {
+		require.Contains(t, upgradeNamesOfThisVersion, productionPlan, "production upgrade plan must be registered")
+		require.NoError(t, recoverylock.ValidatePlanFile(productionPlan, address.NewBech32Codec(accountHRP), modules),
+			"production recovery lock plan %q", productionPlan)
+	}
+	require.NoError(t, recoverylock.ValidatePlanFiles(upgradeNamesOfThisVersion, accountHRP, modules))
 }

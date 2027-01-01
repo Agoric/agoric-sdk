@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"io"
 	stdlog "log"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime/debug"
-	"slices"
 	"time"
 
 	autocliv1 "cosmossdk.io/api/cosmos/autocli/v1"
@@ -397,7 +395,7 @@ func NewAgoricApp(
 		runtime.NewKVStoreService(keys[authtypes.StoreKey]),
 		authtypes.ProtoBaseAccount,
 		maccPerms,
-		authcodec.NewBech32Codec(sdk.GetConfig().GetBech32AccountAddrPrefix()),
+		accountAddressCodec(),
 		sdk.GetConfig().GetBech32AccountAddrPrefix(),
 		authtypes.NewModuleAddress(govtypes.ModuleName).String(),
 	)
@@ -411,12 +409,24 @@ func NewAgoricApp(
 		bApp.Logger(),
 	)
 
-	moduleAddresses := make(map[string]bool, len(maccPerms))
-	for _, name := range slices.Sorted(maps.Keys(maccPerms)) {
-		moduleAddresses[string(authtypes.NewModuleAddress(name))] = true
+	lastBlockTime := func() time.Time {
+		// BaseApp's first CheckTx context after restart has an empty header.
+		// Recover the consensus time from the persisted commit metadata.
+		commits, ok := bApp.CommitMultiStore().(interface {
+			GetCommitInfo(int64) (*storetypes.CommitInfo, error)
+		})
+		if !ok {
+			return time.Time{}
+		}
+		info, err := commits.GetCommitInfo(bApp.LastBlockHeight())
+		if err != nil {
+			panic(fmt.Errorf("read last commit time for recovery lock: %s", err))
+		}
+		return info.Timestamp
 	}
-	app.recoveryLock = recoverylock.New(bApp.ChainID(), moduleAddresses, bApp.Logger(), appCodec,
-		app.AccountKeeper.AddressCodec(), &app.DistrKeeper, &app.SwingSetKeeper, bApp.LastBlockHeight)
+	app.recoveryLock = recoverylock.New(recoveryLockModuleAddresses(), appCodec,
+		app.AccountKeeper.AddressCodec(), sdk.GetConfig().GetBech32AccountAddrPrefix(), &app.DistrKeeper, &app.SwingSetKeeper, bApp.LastBlockHeight, lastBlockTime,
+		runtime.NewKVStoreService(keys[upgradetypes.StoreKey]))
 	app.BankKeeper.AppendSendRestriction(app.recoveryLock.SendRestriction)
 	lockRouter := recoverylock.Router{Inner: app.MsgServiceRouter(), L: app.recoveryLock}
 
@@ -1177,6 +1187,15 @@ func (app *GaiaApp) InitChainer(ctx sdk.Context, req *abci.RequestInitChain) (*a
 		return nil, err
 	}
 
+	var restoreRecoveryLock func() error
+	if recoveryGenesis, ok := genesisState[recoverylock.GenesisKey]; ok {
+		var err error
+		restoreRecoveryLock, err = app.recoveryLock.PrepareGenesis(ctx, recoveryGenesis)
+		if err != nil {
+			return nil, fmt.Errorf("import recovery lock genesis: %s", err)
+		}
+	}
+
 	app.UpgradeKeeper.SetModuleVersionMap(ctx, app.ModuleManager.GetVersionMap())
 	res, err := app.ModuleManager.InitGenesis(ctx, app.appCodec, genesisState)
 	if err != nil {
@@ -1187,6 +1206,11 @@ func (app *GaiaApp) InitChainer(ctx sdk.Context, req *abci.RequestInitChain) (*a
 	// as a default account upon receiving a transfer. See BlockedAddresses().
 	normalizeModuleAccount(ctx, app.AccountKeeper, vbanktypes.ProvisionPoolName)
 	normalizeModuleAccount(ctx, app.AccountKeeper, vbanktypes.ReservePoolName)
+	if restoreRecoveryLock != nil {
+		if err := restoreRecoveryLock(); err != nil {
+			return nil, fmt.Errorf("import recovery lock genesis: %s", err)
+		}
+	}
 
 	// Init early (before first BeginBlock) to run the potentially lengthy bootstrap
 	if app.bootstrapNeeded {
@@ -1240,6 +1264,14 @@ func (app *GaiaApp) Commit() (*abci.ResponseCommit, error) {
 // LoadHeight loads a particular height
 func (app *GaiaApp) LoadHeight(height int64) error {
 	return app.LoadVersion(height)
+}
+
+func recoveryLockModuleAddresses() map[string]bool {
+	addresses := make(map[string]bool, len(maccPerms))
+	for name := range maccPerms {
+		addresses[string(authtypes.NewModuleAddress(name))] = true
+	}
+	return addresses
 }
 
 // ModuleAccountAddrs returns all the app's module account addresses.

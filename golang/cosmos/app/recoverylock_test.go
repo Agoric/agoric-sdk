@@ -5,7 +5,6 @@ package gaia
 import (
 	"context"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -482,17 +481,10 @@ func TestRecoveryLockRecoveryVbankCreditsAndDebits(t *testing.T) {
 	require.EqualValues(t, 10005, f.balance(f.listed.addr))
 }
 
-func TestRecoveryLockMainnetStartupRequiresManifest(t *testing.T) {
+func TestRecoveryLockMainnetStartsBeforeActivation(t *testing.T) {
 	db := dbm.NewMemDB()
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	manifest, err := os.ReadFile("recoverylock/params.json")
-	require.NoError(t, err)
-	if strings.Contains(string(manifest), "SET_BEFORE_TAG") {
-		require.Panics(t, func() { openRecoveryApp(t, db, "agoric-3") })
-		return
-	}
 	require.NotNil(t, openRecoveryApp(t, db, "agoric-3"))
-
 }
 
 func TestRecoveryLockSwingSetPendingBundleOwner(t *testing.T) {

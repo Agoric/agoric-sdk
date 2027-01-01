@@ -21,6 +21,6 @@ func TestRecoveryLockBundlePolicyGas(t *testing.T) {
 	l := &Lock{bundles: bundleReaderFixture{}}
 	var ctx sdk.Context
 	ctx = ctx.WithGasMeter(storetypes.NewGasMeter(1))
-	require.NoError(t, l.checkBundle(ctx, &swingsettypes.MsgSendChunk{ChunkedArtifactId: 1}))
+	require.NoError(t, l.checkBundle(ctx, nil, &swingsettypes.MsgSendChunk{ChunkedArtifactId: 1}))
 	require.Zero(t, ctx.GasMeter().GasConsumed())
 }

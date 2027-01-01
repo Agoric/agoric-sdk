@@ -5,12 +5,16 @@ package gaia
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
+	"cosmossdk.io/core/header"
 	"cosmossdk.io/log"
+	upgradetypes "cosmossdk.io/x/upgrade/types"
 	abci "github.com/cometbft/cometbft/abci/types"
 	cmted25519 "github.com/cometbft/cometbft/crypto/ed25519"
+	tmproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	cmttypes "github.com/cometbft/cometbft/types"
 	dbm "github.com/cosmos/cosmos-db"
 	"github.com/cosmos/cosmos-sdk/baseapp"
@@ -18,18 +22,25 @@ import (
 	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
 	simtestutil "github.com/cosmos/cosmos-sdk/testutil/sims"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	"github.com/cosmos/cosmos-sdk/types/module"
 	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 
+	"github.com/Agoric/agoric-sdk/golang/cosmos/agoric"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/app/recoverylock"
 	"github.com/Agoric/agoric-sdk/golang/cosmos/vm"
+	swingsetkeeper "github.com/Agoric/agoric-sdk/golang/cosmos/x/swingset/keeper"
+	swingsettypes "github.com/Agoric/agoric-sdk/golang/cosmos/x/swingset/types"
 	vbanktypes "github.com/Agoric/agoric-sdk/golang/cosmos/x/vbank/types"
+	vstoragetesting "github.com/Agoric/agoric-sdk/golang/cosmos/x/vstorage/testing"
 )
 
-func newRecoveryBlockFixture(t *testing.T) (recoveryFixture, sdk.AccAddress, abci.RequestFinalizeBlock) {
+func init() { agoric.SetAgoricConfig(sdk.GetConfig()) }
+
+func newRecoveryBlockApp(t *testing.T) (*GaiaApp, dbm.DB) {
 	t.Helper()
 	db := dbm.NewMemDB()
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
@@ -38,9 +49,16 @@ func newRecoveryBlockFixture(t *testing.T) (recoveryFixture, sdk.AccAddress, abc
 	}
 	opts := viper.New()
 	opts.Set(flags.FlagHome, t.TempDir())
+	opts.Set(FlagSwingStoreExportMode, "skip")
+	opts.Set(FlagSwingStoreExportDir, t.TempDir())
 	app := NewAgoricApp(controller, vm.NewAgdServer(), log.NewNopLogger(), db, nil, true,
 		opts, baseapp.SetChainID(recoveryTestChain))
+	return app, db
+}
 
+func newRecoveryBlockFixture(t *testing.T) (recoveryFixture, sdk.AccAddress, abci.RequestFinalizeBlock, dbm.DB) {
+	t.Helper()
+	app, db := newRecoveryBlockApp(t)
 	signer := func(role string) recoverySigner {
 		key := secp256k1.GenPrivKeyFromSecret([]byte("recovery fee isolation test: " + role))
 		return recoverySigner{key: key, addr: sdk.AccAddress(key.PubKey().Address())}
@@ -69,11 +87,65 @@ func newRecoveryBlockFixture(t *testing.T) (recoveryFixture, sdk.AccAddress, abc
 	f.ctx = app.GetContextForFinalizeBlock(nil)
 	return f, recipient, abci.RequestFinalizeBlock{
 		Height: 10, Time: blockTime, ProposerAddress: validator.Address,
-	}
+	}, db
+}
+
+func TestRecoveryLockEnforcementAfterGenesisImport(t *testing.T) {
+	f, recipient, block, _ := newRecoveryBlockFixture(t)
+	app := f.app
+	ctx := f.ctx.WithBlockHeight(block.Height).WithBlockTime(block.Time)
+	unbonding, err := app.StakingKeeper.UnbondingTime(ctx)
+	require.NoError(t, err)
+	require.NoError(t, app.recoveryLock.Activate(ctx, "RECOVERY_LOCK_TEST", app.StakingKeeper.UnbondingTime))
+	coins := recoveryCoins(1)
+	require.ErrorIs(t, app.BankKeeper.SendCoins(ctx, f.listed.addr, recipient, coins), recoverylock.ErrLocked)
+	_, err = app.FinalizeBlock(&block)
+	require.NoError(t, err)
+	_, err = app.Commit()
+	require.NoError(t, err)
+
+	exported, err := app.ExportAppStateAndValidators(false, nil, nil)
+	require.NoError(t, err)
+	imported, _ := newRecoveryBlockApp(t)
+	// This Go fixture has no SwingStore artifacts to restore.
+	var state GenesisState
+	require.NoError(t, json.Unmarshal(exported.AppState, &state))
+	state[swingsettypes.ModuleName] = imported.DefaultGenesis()[swingsettypes.ModuleName]
+	appState, err := json.Marshal(state)
+	require.NoError(t, err)
+	_, err = imported.InitChain(&abci.RequestInitChain{
+		ChainId: recoveryTestChain, InitialHeight: exported.Height, Time: block.Time.Add(time.Second),
+		AppStateBytes: appState, ConsensusParams: &exported.ConsensusParams,
+	})
+	require.NoError(t, err)
+
+	expiry := block.Time.Add(2*unbonding + 7*24*time.Hour)
+	importCtx := imported.GetContextForFinalizeBlock(nil).WithBlockHeight(exported.Height)
+	require.ErrorIs(t, imported.BankKeeper.SendCoins(importCtx.WithBlockTime(expiry.Add(-time.Nanosecond)), f.listed.addr, recipient, coins), recoverylock.ErrLocked)
+	require.NoError(t, imported.BankKeeper.SendCoins(importCtx.WithBlockTime(expiry), f.listed.addr, recipient, coins))
+}
+
+func TestRecoveryLockRejectsInvalidGenesisBeforeSwingStoreRestore(t *testing.T) {
+	app, _ := newRecoveryBlockApp(t)
+	state := app.DefaultGenesis()
+	state[recoverylock.GenesisKey] = json.RawMessage(`{}`)
+	var swingState map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(state[swingsettypes.ModuleName], &swingState))
+	swingState["swing_store_export_data_hash"] = json.RawMessage(`"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`)
+	// The fixture has no SwingStore export directory, so reaching restore would panic.
+	var err error
+	state[swingsettypes.ModuleName], err = json.Marshal(swingState)
+	require.NoError(t, err)
+	appState, err := json.Marshal(state)
+	require.NoError(t, err)
+	_, err = app.InitChain(&abci.RequestInitChain{
+		ChainId: recoveryTestChain, InitialHeight: 10, Time: time.Unix(100, 0), AppStateBytes: appState,
+	})
+	require.ErrorContains(t, err, "invalid recovery lock genesis window")
 }
 
 func TestRecoveryLockFinalizeBlockRecoveryFeeIsolation(t *testing.T) {
-	f, recipient, block := newRecoveryBlockFixture(t)
+	f, recipient, block, _ := newRecoveryBlockFixture(t)
 	app := f.app
 	app.recoveryLock.SetTestConfig(10, 200, f.recovery.addr, []sdk.AccAddress{f.listed.addr}, []sdk.AccAddress{f.payer.addr})
 
@@ -113,7 +185,7 @@ func TestRecoveryLockMalformedFeeGranterModes(t *testing.T) {
 	}
 	run := func(t *testing.T, active, listed bool) [3]outcome {
 		t.Helper()
-		f, recipient, block := newRecoveryBlockFixture(t)
+		f, recipient, block, _ := newRecoveryBlockFixture(t)
 		_, err := f.app.FinalizeBlock(&block)
 		require.NoError(t, err)
 		_, err = f.app.Commit()
@@ -181,4 +253,104 @@ func TestRecoveryLockMalformedFeeGranterModes(t *testing.T) {
 		require.Equal(t, [3]outcome{upstream[0], upstream[0], upstream[0]}, upstream)
 		require.Equal(t, upstream, run(t, true, false))
 	})
+}
+
+// The upgrade runs in the pre-block phase, before any of its transactions.
+func TestRecoveryLockActivatesInUpgradeBlock(t *testing.T) {
+	const name = "RECOVERY_LOCK_TEST"
+	f, recipient, block, db := newRecoveryBlockFixture(t)
+	app := f.app
+	plan := upgradetypes.Plan{Name: name, Height: block.Height + 1}
+	app.UpgradeKeeper.SetUpgradeHandler(name, makeUnreleasedUpgradeHandler(app, name))
+
+	// The fixture applies a follow-up upgrade, after the release's primary upgrade.
+	priorPlan := upgradetypes.Plan{Name: upgradeNamesOfThisVersion[0], Height: block.Height - 1}
+	app.UpgradeKeeper.SetUpgradeHandler(priorPlan.Name, func(_ context.Context, _ upgradetypes.Plan, versions module.VersionMap) (module.VersionMap, error) {
+		return versions, nil
+	})
+	priorCtx := f.ctx.WithHeaderInfo(header.Info{Height: priorPlan.Height})
+	require.NoError(t, app.UpgradeKeeper.ApplyUpgrade(priorCtx, priorPlan))
+
+	queues := []string{swingsetkeeper.StoragePathHighPriorityQueue, swingsetkeeper.StoragePathActionQueue}
+	restricted := fmt.Sprintf(`{"action":{"type":"WALLET_ACTION","owner":%q}}`, f.listed.addr.String())
+	unrestricted := `{"action":{"type":"VBANK_BALANCE_UPDATE"}}`
+	for _, queue := range queues {
+		require.NoError(t, app.VstorageKeeper.PushQueueItem(f.ctx, queue, restricted))
+		require.NoError(t, app.VstorageKeeper.PushQueueItem(f.ctx, queue, unrestricted))
+	}
+	_, err := app.FinalizeBlock(&block)
+	require.NoError(t, err)
+	_, err = app.Commit()
+	require.NoError(t, err)
+
+	// Model a plan scheduled by the previous binary. This process has the
+	// new handler registered, so a pre-block before H would reject that plan.
+	previous := app.NewUncachedContext(false, tmproto.Header{ChainID: recoveryTestChain, Height: block.Height, Time: block.Time})
+	require.NoError(t, app.UpgradeKeeper.ScheduleUpgrade(previous, plan))
+
+	block.Height++
+	block.Time = block.Time.Add(time.Second)
+	f.ctx = app.GetContextForCheckTx(nil)
+	for _, queue := range queues {
+		items, err := vstoragetesting.GetQueueItems(f.ctx, app.VstorageKeeper, queue)
+		require.NoError(t, err)
+		require.Equal(t, []string{restricted, unrestricted}, items)
+	}
+	encode := func(to, payer sdk.AccAddress, signers ...recoverySigner) []byte {
+		msg := banktypes.NewMsgSend(f.listed.addr, to, recoveryCoins(10))
+		tx := f.signed(t, []sdk.Msg{msg}, payer, nil, recoveryCoins(1), signers...)
+		encoded, err := app.GetTxConfig().TxEncoder()(tx)
+		require.NoError(t, err)
+		return encoded
+	}
+	refused := encode(recipient, nil, f.listed)
+	allowed := encode(f.recovery.addr, f.payer.addr, f.listed, f.payer)
+	admit, err := app.CheckTx(&abci.RequestCheckTx{Tx: refused, Type: abci.CheckTxType_New})
+	require.NoError(t, err)
+	require.Zero(t, admit.Code, admit.Log)
+
+	proposal, err := app.ProcessProposal(&abci.RequestProcessProposal{
+		Txs: [][]byte{refused}, Height: block.Height, Time: block.Time, ProposerAddress: block.ProposerAddress,
+	})
+	require.NoError(t, err)
+	require.Equal(t, abci.ResponseProcessProposal_ACCEPT, proposal.Status)
+
+	// The upgraded process starts with the SwingSet controller stopped.
+	app.controllerInited = false
+	block.Txs = [][]byte{refused, allowed}
+	result, err := app.FinalizeBlock(&block)
+	require.NoError(t, err)
+	require.Len(t, result.TxResults, 2)
+	require.Equal(t, recoverylock.ErrLocked.Codespace(), result.TxResults[0].Codespace, result.TxResults[0].Log)
+	require.Equal(t, recoverylock.ErrLocked.ABCICode(), result.TxResults[0].Code, result.TxResults[0].Log)
+	require.Zero(t, result.TxResults[1].Code, result.TxResults[1].Log)
+	f.ctx = app.GetContextForFinalizeBlock(nil)
+	for _, queue := range queues {
+		items, err := vstoragetesting.GetQueueItems(f.ctx, app.VstorageKeeper, queue)
+		require.NoError(t, err)
+		require.Equal(t, []string{unrestricted}, items)
+	}
+
+	_, err = app.Commit()
+	require.NoError(t, err)
+	for _, mode := range []abci.CheckTxType{abci.CheckTxType_New, abci.CheckTxType_Recheck} {
+		result, err := app.CheckTx(&abci.RequestCheckTx{Tx: refused, Type: mode})
+		require.NoError(t, err)
+		require.Equal(t, recoverylock.ErrLocked.Codespace(), result.Codespace, result.Log)
+		require.Equal(t, recoverylock.ErrLocked.ABCICode(), result.Code, result.Log)
+	}
+	block.Height++
+	block.Time = block.Time.Add(time.Second)
+	block.Txs = [][]byte{refused}
+	next, err := app.FinalizeBlock(&block)
+	require.NoError(t, err)
+	require.Equal(t, recoverylock.ErrLocked.ABCICode(), next.TxResults[0].Code)
+	_, err = app.Commit()
+	require.NoError(t, err)
+
+	reopened := openRecoveryApp(t, db, recoveryTestChain)
+	checked, err := reopened.CheckTx(&abci.RequestCheckTx{Tx: refused, Type: abci.CheckTxType_New})
+	require.NoError(t, err)
+	require.Equal(t, recoverylock.ErrLocked.Codespace(), checked.Codespace, checked.Log)
+	require.Equal(t, recoverylock.ErrLocked.ABCICode(), checked.Code, checked.Log)
 }

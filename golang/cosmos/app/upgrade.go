@@ -295,6 +295,10 @@ func makeUnreleasedUpgradeHandler(app *GaiaApp, targetUpgrade string) upgradetyp
 			return mvm, err
 		}
 
+		if err := app.recoveryLock.Activate(ctx, plan.Name, app.StakingKeeper.UnbondingTime); err != nil {
+			return nil, err
+		}
+
 		return mvm, nil
 	}
 }

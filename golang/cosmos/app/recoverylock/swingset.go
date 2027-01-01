@@ -18,12 +18,12 @@ type BundleReader interface {
 	GetPendingBundleInstall(sdk.Context, uint64) *swingsettypes.MsgInstallBundle
 }
 
-func (l *Lock) checkBundle(ctx sdk.Context, msg *swingsettypes.MsgSendChunk) error {
+func (l *Lock) checkBundle(ctx sdk.Context, policy *config, msg *swingsettypes.MsgSendChunk) error {
 	// Meter the policy lookup separately so the upload's gas follows the
 	// work performed by the message server.
 	policyCtx := ctx.WithGasMeter(storetypes.NewInfiniteGasMeter())
 	pending := l.bundles.GetPendingBundleInstall(policyCtx, msg.ChunkedArtifactId)
-	if pending != nil && l.cfg.isListed(pending.Submitter) {
+	if pending != nil && policy.isListed(pending.Submitter) {
 		return locked("bundle installation by a listed account is restricted")
 	}
 	return nil
@@ -32,7 +32,8 @@ func (l *Lock) checkBundle(ctx sdk.Context, msg *swingsettypes.MsgSendChunk) err
 // PruneInboundQueue screens pending SwingSet actions while the lock is active.
 // Unlisted actions and bridge payouts retain their relative order.
 func (l *Lock) PruneInboundQueue(ctx sdk.Context, storage vstoragekeeper.Keeper, queues ...string) (err error) {
-	if !l.active(ctx) {
+	policy := l.activeConfig(ctx)
+	if policy == nil {
 		return nil
 	}
 	// Commit both queue updates only after all pending entries are checked.
@@ -43,7 +44,7 @@ func (l *Lock) PruneInboundQueue(ctx sdk.Context, storage vstoragekeeper.Keeper,
 		}
 	}()
 	for _, queue := range queues {
-		if err := l.pruneQueue(cache, storage, queue); err != nil {
+		if err := l.pruneQueue(cache, policy, storage, queue); err != nil {
 			return err
 		}
 	}
@@ -51,7 +52,7 @@ func (l *Lock) PruneInboundQueue(ctx sdk.Context, storage vstoragekeeper.Keeper,
 	return nil
 }
 
-func (l *Lock) pruneQueue(ctx sdk.Context, storage vstoragekeeper.Keeper, queue string) error {
+func (l *Lock) pruneQueue(ctx sdk.Context, policy *config, storage vstoragekeeper.Keeper, queue string) error {
 	head, err := storage.GetIntValue(ctx, queue+".head")
 	if err != nil {
 		return err
@@ -65,7 +66,7 @@ func (l *Lock) pruneQueue(ctx sdk.Context, storage vstoragekeeper.Keeper, queue 
 	for read := head; read.LT(tail); read = read.Add(step) {
 		readPath := queue + "." + read.String()
 		record := storage.GetEntry(ctx, readPath).StringValue()
-		drop, err := l.restrictedAction(record)
+		drop, err := l.restrictedAction(policy, record)
 		if err != nil {
 			return fmt.Errorf("recovery lock queue entry %s: %s", readPath, err)
 		}
@@ -87,7 +88,7 @@ func (l *Lock) pruneQueue(ctx sdk.Context, storage vstoragekeeper.Keeper, queue 
 	return nil
 }
 
-func (l *Lock) restrictedAction(record string) (bool, error) {
+func (l *Lock) restrictedAction(policy *config, record string) (bool, error) {
 	var queued struct {
 		Action struct {
 			Type      string `json:"type"`
@@ -114,5 +115,5 @@ func (l *Lock) restrictedAction(record string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return l.cfg.isListed(addr), nil
+	return policy.isListed(addr), nil
 }

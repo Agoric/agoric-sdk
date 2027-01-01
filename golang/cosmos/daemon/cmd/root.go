@@ -224,6 +224,7 @@ func initRootCmd(sender vm.Sender, rootCmd *cobra.Command, encodingConfig params
 		basicManager,
 		gaia.DefaultNodeHome,
 	)
+	addRecoveryLockGenesisValidation(genesisCmd, basicManager)
 
 	rootCmd.AddCommand(
 		genutilcli.InitCmd(basicManager, gaia.DefaultNodeHome),

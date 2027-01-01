@@ -35,10 +35,11 @@ func (r MsgServices) RegisterService(desc *grpc.ServiceDesc, server any) {
 
 func (l *Lock) checkExecution(ctx context.Context, msg sdk.Msg) (bool, error) {
 	sctx := sdk.UnwrapSDKContext(ctx)
-	if !l.active(sctx) {
+	policy := l.activeConfig(sctx)
+	if policy == nil {
 		return false, nil
 	}
-	listed, err := l.checkMsg(sctx, msg, false)
+	listed, err := l.checkMsg(sctx, policy, msg, false)
 	if err != nil || !listed {
 		return false, err
 	}

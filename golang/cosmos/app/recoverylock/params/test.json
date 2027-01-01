@@ -1,0 +1,11 @@
+{
+  "list": "test-web3auth.txt",
+  "list_sha256": "77da1ca35d1dd92de9b7673f4329fa25ce7059ebc36c7f4943a176bbcce2057e",
+  "list_count": 1,
+  "recovery_address": "agorictest1n40n64m9t2q7jzyl4gfq82pk4p857c2ph5n74m",
+  "fee_payers": [
+    "agorictest1f99easx8fkwyj4jhu56merk7c0cqv4g8ths6rm"
+  ],
+  "expiry_margin": 604800,
+  "unbonding_factor": "2.0"
+}
